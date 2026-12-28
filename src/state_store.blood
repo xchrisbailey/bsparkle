@@ -1,0 +1,99 @@
+namespace bsparkle
+
+/// Returns the current wall-clock Unix timestamp in seconds.
+pub fn now_epoch_s() -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns <= 0i64 {
+        return 0u64
+    }
+    (ts.ns / 1_000_000_000i64).to_u64()
+}
+
+/// Sanitizes a bundle identifier into a single safe directory component.
+pub fn safe_bundle_dir_name(bundle_id: str) -> str {
+    let trimmed = bundle_id.trim()
+    if trimmed.is_empty() {
+        return "bsparkle-app"
+    }
+    let out = std.bytes.Bytes.with_capacity(trimmed.len())
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 97u8 && b <= 122u8) ||
+                 (b >= 65u8 && b <= 90u8) ||
+                 (b >= 48u8 && b <= 57u8) ||
+                 b == 46u8 || b == 45u8 || b == 95u8
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte(95u8)
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => "bsparkle-app"
+    }
+}
+
+/// Default persisted state file path:
+/// `~/Library/Application Support/<bundle_id>/bsparkle.json`.
+pub fn default_state_file_path(bundle_id: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let base = std.path.join(std.path.join(home, "Library/Application Support"), safe_bundle_dir_name(bundle_id))
+    std.path.join(base, "bsparkle.json")
+}
+
+/// Default staging parent directory:
+/// `~/Library/Caches/<bundle_id>/bsparkle`.
+pub fn default_cache_root_path(bundle_id: str) -> str needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    std.path.join(std.path.join(std.path.join(home, "Library/Caches"), safe_bundle_dir_name(bundle_id)), "bsparkle")
+}
+
+/// Loads `PersistedState` from `path`, returning defaults when the file is absent or unreadable.
+pub fn load_persisted_state(path: str) -> PersistedState needs { std.sys.Fs } {
+    let raw_opt: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+    let .Some(raw) = raw_opt else {
+        return PersistedState {}
+    }
+    try { std.json.decode<PersistedState>(raw)? } catch {
+        std.json.Bad { .. } => PersistedState {}
+    }
+}
+
+/// Saves `PersistedState` atomically to `path` (temp file + rename).
+pub fn save_persisted_state(path: str, state: PersistedState) needs { std.sys.Fs } fails { UpdateError } {
+    let parent_opt: Option<str> = try { .Some(std.path.parent(path)?) } catch {
+        NotFound { .. } => .None
+    }
+    if parent_opt is .Some(dir) && !dir.is_empty() {
+        try { std.sys.Fs.make_dir_all(dir)? } catch {
+            std.sys.IoError { .. } => fail UpdateError.new(.Io, "failed to create state dir: $dir")
+        }
+    }
+    let json = std.json.encode(state)
+    let tmp = "$path.tmp"
+    try {
+        std.sys.write_text(tmp, json)?
+        std.sys.Fs.rename(tmp, path)?
+    } catch {
+        std.sys.IoError { .. } => fail UpdateError.new(.Io, "failed to save updater state: $path")
+    }
+}
+
+/// Creates a fresh private `0700` staging directory under `cache_root`.
+pub fn create_private_stage_dir(cache_root: str) -> str needs { std.sys.Fs, std.sys.Random } fails { UpdateError } {
+    try { std.sys.Fs.make_dir_all(cache_root)? } catch {
+        std.sys.IoError { .. } => fail UpdateError.new(.Io, "failed to create cache root: $cache_root")
+    }
+    let rnd: Vec<u8> = try { std.sys.Random.bytes(16u64)? } catch {
+        std.os.Errno { .. } => fail UpdateError.new(.Io, "failed to generate staging directory entropy")
+    }
+    let hex = std.enc.hex_str(rnd.view_of())
+    let dir = std.path.join(cache_root, "stage-$hex")
+    try { std.sys.Fs.create_dir_mode(dir, 0o700u32)? } catch {
+        std.sys.IoError { .. } => fail UpdateError.new(.Io, "failed to create private stage dir: $dir")
+    }
+    dir
+}

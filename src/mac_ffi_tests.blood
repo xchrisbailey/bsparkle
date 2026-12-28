@@ -1,0 +1,117 @@
+namespace bsparkle
+
+priv fn run_sh(cmd: str) -> bool needs { std.sys.Process } {
+    let c = std.sys.command("/bin/sh")
+    c.args.push("-c")
+    c.args.push(cmd.clone())
+    try {
+        let _ = std.sys.Process.run(c)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+        std.sys.Nonzero { .. } => false
+    }
+}
+
+test "macos native FFI os_version, capability, pipe, stat_owner, and wait_pid" {
+    provide { std.sys.Host, BSparkleMacSys, Platform.Live } {
+        let os_ver = Platform.os_version()
+        assert os_version_meets_min(os_ver, "15.0")?
+
+        // Under blood test we are not inside a .app bundle.
+        assert Platform.install_capability() is .NotInAppBundle
+        assert Platform.main_bundle_path().is_none()
+
+        // Non-blocking self-pipe roundtrip.
+        let pipe_opt = Platform.pipe_create()
+        let .Some((rd, wr)) = pipe_opt else { assert false; return }
+        Platform.pipe_notify(wr)
+        Platform.pipe_drain(rd)
+        Platform.pipe_close(rd)
+        Platform.pipe_close(wr)
+
+        // Waiting on an unused PID returns cleanly.
+        assert Platform.wait_pid_exit(0, 100u64)
+    }
+}
+
+test "macos native FFI real bundle signing, ditto extraction, tamper rejection, and atomic replace" {
+    provide { std.sys.Host, BSparkleMacSys, Platform.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("bsparkle-mac-")?
+        defer { tmp.close_quiet() }
+
+        let bid = "com.example.bsparkletest"
+        let v1_app = std.path.join(tmp.path(), "v1/Dummy.app")
+        let v2_app = std.path.join(tmp.path(), "v2/Dummy.app")
+        let zip_path = std.path.join(tmp.path(), "Dummy-0.2.0.zip")
+        let extract_dir = std.path.join(tmp.path(), "extracted")
+        std.sys.Fs.make_dir_all(extract_dir)?
+
+        // Build two tiny real signed .app bundles using /usr/bin/true as the Mach-O executable.
+        let setup_cmd = """
+set -eu
+make_app() {
+  local dir="$$1" ver="$$2"
+  mkdir -p "$$dir/Contents/MacOS"
+  cp /usr/bin/true "$$dir/Contents/MacOS/Dummy"
+  chmod +x "$$dir/Contents/MacOS/Dummy"
+  cat > "$$dir/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleIdentifier</key><string>com.example.bsparkletest</string>
+  <key>CFBundleExecutable</key><string>Dummy</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$$ver</string>
+  <key>CFBundleVersion</key><string>$$ver</string>
+</dict></plist>
+EOF
+  codesign --force --sign - --identifier "com.example.bsparkletest" "$$dir"
+}
+make_app "$v1_app" "0.1.0"
+make_app "$v2_app" "0.2.0"
+ditto -c -k --sequesterRsrc --keepParent "$v2_app" "$zip_path"
+"""
+        assert run_sh(setup_cmd)
+
+        // Extract via native ditto FFI.
+        assert Platform.extract_zip(zip_path, extract_dir)
+        let staged_app = std.path.join(extract_dir, "Dummy.app")
+        assert Platform.bundle_version(staged_app) == .Some("0.2.0")
+        assert Platform.bundle_id(staged_app) == .Some(bid.clone())
+
+        // SecStaticCodeCheckValidityWithErrors passes on valid bundle.
+        assert Platform.verify_bundle(staged_app, bid, false) is .Valid
+        // Wrong bundle ID is rejected.
+        assert Platform.verify_bundle(staged_app, "com.example.other", false) is .BundleIdMismatch
+
+        // Atomic replace swaps v1 (0.1.0) -> v2 (0.2.0) in place!
+        let owner_opt = Platform.stat_owner(v1_app)
+        let .Some((uid, gid)) = owner_opt else { assert false; return }
+        assert Platform.atomic_replace(v1_app, staged_app, uid, gid, false)
+        assert Platform.bundle_version(v1_app) == .Some("0.2.0")
+        assert Platform.verify_bundle(v1_app, bid, false) is .Valid
+
+        // Tampering with a file inside the signed bundle causes SecStaticCode rejection.
+        let extra = std.path.join(v1_app, "Contents/MacOS/tamper.txt")
+        std.sys.write_text(extra, "evil")?
+        assert Platform.verify_bundle(v1_app, bid, false) is .BadSignature
+    }
+}
+
+test "bsparkle.Live bundle wires http.Client.Live and self-pipe wake_fd" {
+    provide { std.sys.Host, std.tasks.PoolTasks, bsparkle.Live } {
+        let cfg = Config {
+            feed_url: "https://example.invalid/update.json"
+            public_key_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+            current_version: "0.1.0"
+            bundle_id: "com.example.bsparkle-live-smoke"
+            auto_check: false
+        }
+        let got_fd = with_client(cfg, |client| -> bool {
+            assert client.install_capability() is .NotInAppBundle
+            client.wake_fd() >= 0
+        })
+        assert got_fd
+    }
+}

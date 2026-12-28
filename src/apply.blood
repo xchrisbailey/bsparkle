@@ -1,0 +1,203 @@
+namespace bsparkle
+
+/// Parsed arguments for the built-in `--bsparkle-apply` detached/elevated swap helper.
+pub struct ApplyArgs {
+    pub elevated: bool = false
+    pub wait_pid: i32 = 0
+    pub owner_uid: u32 = 0u32
+    pub owner_gid: u32 = 0u32
+    pub relaunch_uid: u32 = 0u32
+    pub target_app: str = ""
+    pub staged_app: str = ""
+    pub stage_dir: str = ""
+    pub state_file: str = ""
+    pub bundle_id: str = ""
+}
+
+priv fn parse_u32_arg(raw: str) -> Option<u32> {
+    let v_opt: Option<u64> = try { .Some(std.num.parse_u64(raw)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    if v_opt is .Some(v) && v <= 4_294_967_295u64 {
+        return .Some(v.to_u32())
+    }
+    .None
+}
+
+priv fn parse_i32_arg(raw: str) -> Option<i32> {
+    let v_opt: Option<i64> = try { .Some(std.num.parse_i64(raw)?) } catch {
+        std.Malformed { .. } => .None
+        std.Overflow { .. } => .None
+    }
+    if v_opt is .Some(v) && v >= -2_147_483_648i64 && v <= 2_147_483_647i64 {
+        return .Some(v.to_i32())
+    }
+    .None
+}
+
+/// Parses `--bsparkle-apply` arguments from `argv`. Returns `.None` if `--bsparkle-apply` is not present.
+pub fn parse_apply_args(argv: [str]) -> Option<ApplyArgs> {
+    if argv.is_empty() || argv[0] != "--bsparkle-apply" {
+        return .None
+    }
+    let out = ApplyArgs {}
+    let i: u64 = 1u64
+    while i < argv.len() {
+        let flag = argv[i]
+        if flag == "--elevated" {
+            out.elevated = true
+            i += 1u64
+        } else if i + 1u64 < argv.len() {
+            let val = argv[i + 1u64]
+            if flag == "--wait-pid" {
+                out.wait_pid = parse_i32_arg(val) ?? 0
+            } else if flag == "--owner-uid" {
+                out.owner_uid = parse_u32_arg(val) ?? 0u32
+            } else if flag == "--owner-gid" {
+                out.owner_gid = parse_u32_arg(val) ?? 0u32
+            } else if flag == "--relaunch-uid" {
+                out.relaunch_uid = parse_u32_arg(val) ?? 0u32
+            } else if flag == "--target" {
+                out.target_app = val.clone()
+            } else if flag == "--staged" {
+                out.staged_app = val.clone()
+            } else if flag == "--stage-dir" {
+                out.stage_dir = val.clone()
+            } else if flag == "--state-file" {
+                out.state_file = val.clone()
+            } else if flag == "--bundle-id" {
+                out.bundle_id = val.clone()
+            }
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    .Some(move out)
+}
+
+priv fn is_safe_app_path(path: str) -> bool {
+    !path.is_empty() && path.starts_with("/") && path.ends_with(".app") && !path.contains("..")
+}
+
+priv fn record_apply_error(state_file: str, msg: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if state_file.is_empty() {
+        return
+    }
+    let st = load_persisted_state(state_file)
+    st.last_install_error = msg.clone()
+    try { save_persisted_state(state_file, st)? } catch {
+        UpdateError { message, .. } => std.sys.Stdio.eprintln("bsparkle: failed to persist apply error: $message")
+    }
+}
+
+priv fn clear_apply_error(state_file: str) needs { std.sys.Fs, std.sys.Stdio } {
+    if state_file.is_empty() {
+        return
+    }
+    let st = load_persisted_state(state_file)
+    if !st.last_install_error.is_empty() {
+        st.last_install_error = ""
+        try { save_persisted_state(state_file, st)? } catch {
+            UpdateError { message, .. } => std.sys.Stdio.eprintln("bsparkle: failed to clear apply error: $message")
+        }
+    }
+}
+
+/// Runs the atomic swap and relaunch sequence.
+///
+/// Security invariant (especially for `--elevated`):
+/// Independently re-verifies `Platform.verify_bundle` (matching Team ID + Bundle ID) on BOTH
+/// `args.target_app` and `args.staged_app` before writing the `BSPARKLE_READY` handshake or
+/// mutating the filesystem, preventing privilege-escalation abuse by unprivileged callers.
+pub fn run_apply_helper(args: ApplyArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio, Platform } {
+    if !is_safe_app_path(args.target_app) || !is_safe_app_path(args.staged_app) || args.bundle_id.is_empty() {
+        std.sys.Stdio.eprintln("bsparkle: apply helper rejected invalid arguments")
+        return 2u8
+    }
+
+    // Independent privilege-escalation guard: verify both target and staged bundles belong to our app/team.
+    let target_ok = Platform.verify_bundle(args.target_app, args.bundle_id, true)
+    if !(target_ok is .Valid) {
+        std.sys.Stdio.eprintln("bsparkle: apply helper rejected target bundle signature")
+        return 3u8
+    }
+    let staged_ok = Platform.verify_bundle(args.staged_app, args.bundle_id, true)
+    if !(staged_ok is .Valid) {
+        std.sys.Stdio.eprintln("bsparkle: apply helper rejected staged bundle signature")
+        return 4u8
+    }
+
+    // For elevated mode, acknowledge handshake so parent knows authorization + verification succeeded
+    // and can exit cleanly before we swap.
+    if args.elevated {
+        let ready = std.bytes.of_str("BSPARKLE_READY\n")
+        let _written = try {
+            std.sys.Stdio.write_out(ready.view_of())?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bsparkle: failed writing ready handshake")
+                false
+            }
+        }
+    }
+
+    // Wait up to 15 seconds for parent process to exit.
+    if args.wait_pid > 0 {
+        let _ = Platform.wait_pid_exit(args.wait_pid, 15_000u64)
+    }
+
+    let replaced = Platform.atomic_replace(
+        args.target_app,
+        args.staged_app,
+        args.owner_uid,
+        args.owner_gid,
+        args.elevated,
+    )
+
+    if !replaced {
+        record_apply_error(args.state_file, "Atomic replacement of application bundle failed")
+        let _ = Platform.relaunch_app(args.target_app, args.relaunch_uid, args.elevated)
+        return 5u8
+    }
+
+    Platform.remove_quarantine(args.target_app)
+    clear_apply_error(args.state_file)
+
+    if !args.stage_dir.is_empty() && args.stage_dir.starts_with("/") && !args.stage_dir.contains("..") {
+        let _removed = try {
+            std.sys.Fs.remove_tree(args.stage_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("bsparkle: warning: failed to remove staging dir ${args.stage_dir}")
+                false
+            }
+        }
+    }
+
+    if !Platform.relaunch_app(args.target_app, args.relaunch_uid, args.elevated) {
+        record_apply_error(args.state_file, "Update installed, but automatic relaunch failed")
+        return 6u8
+    }
+
+    0u8
+}
+
+/// Call at the very top of your macOS app's `main()`:
+/// ```blood
+/// if bsparkle.maybe_run_apply_helper() is .Some(code) {
+///     return code
+/// }
+/// ```
+/// Returns `.None` during normal launches, or `.Some(exit_code)` when invoked as the apply helper.
+pub fn maybe_run_apply_helper() -> Option<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Platform } {
+    let args = std.os.args()
+    let parsed = parse_apply_args(args.view_of())
+    let .Some(apply_args) = parsed else {
+        return .None
+    }
+    .Some(run_apply_helper(apply_args))
+}

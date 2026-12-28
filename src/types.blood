@@ -1,0 +1,249 @@
+namespace bsparkle
+
+/// Target identifier for Apple Silicon macOS binaries.
+pub const TARGET_DARWIN_ARM64: str = "darwin-arm64"
+
+/// Current `update.json` schema version.
+pub const MANIFEST_SCHEMA_VERSION: u32 = 1u32
+
+/// Default maximum manifest response size (512 KiB).
+pub const DEFAULT_MAX_MANIFEST_BYTES: u64 = 524_288u64
+
+/// Default maximum update archive size (512 MiB).
+pub const DEFAULT_MAX_ARCHIVE_BYTES: u64 = 536_870_912u64
+
+/// Default background check interval (24 hours).
+pub const DEFAULT_CHECK_INTERVAL_S: u64 = 86_400u64
+
+/// Configuration passed by a host application to `bsparkle`.
+pub struct Config {
+    /// HTTPS URL pointing to the signed `update.json` manifest.
+    pub feed_url: str
+    /// Base64-encoded 32-byte Ed25519 public key baked into the app.
+    pub public_key_b64: str
+    /// Currently installed semantic version (e.g. `"0.1.0"`).
+    pub current_version: str
+    /// Bundle identifier (e.g. `"com.xchrisbailey.heme"`), used for cache/state dirs and code-sign checks.
+    pub bundle_id: str
+    /// Target key inside `update.json` (defaults to `"darwin-arm64"`).
+    pub target: str = TARGET_DARWIN_ARM64
+    /// Minimum seconds between automatic checks.
+    pub check_interval_s: u64 = DEFAULT_CHECK_INTERVAL_S
+    /// Whether periodic background checks are enabled.
+    pub auto_check: bool = true
+    /// Optional custom User-Agent header value.
+    pub user_agent: str = "bsparkle/0.1.0"
+    /// Allow non-HTTPS feed/download URLs (for local testing only; always `false` in production).
+    pub allow_insecure_http: bool = false
+    /// Maximum allowed manifest size in bytes.
+    pub max_manifest_bytes: u64 = DEFAULT_MAX_MANIFEST_BYTES
+    /// Maximum allowed archive size in bytes.
+    pub max_archive_bytes: u64 = DEFAULT_MAX_ARCHIVE_BYTES
+}
+
+pub fn Config.duplicate(c: Config) -> Config {
+    Config {
+        feed_url: c.feed_url.clone()
+        public_key_b64: c.public_key_b64.clone()
+        current_version: c.current_version.clone()
+        bundle_id: c.bundle_id.clone()
+        target: c.target.clone()
+        check_interval_s: c.check_interval_s
+        auto_check: c.auto_check
+        user_agent: c.user_agent.clone()
+        allow_insecure_http: c.allow_insecure_http
+        max_manifest_bytes: c.max_manifest_bytes
+        max_archive_bytes: c.max_archive_bytes
+    }
+}
+
+/// Downloadable archive metadata for a single target inside `update.json`.
+@derive(std.Json, std.Eq)
+pub struct TargetAsset {
+    pub url: str
+    pub sha256: str
+    pub size: u64
+}
+
+pub fn TargetAsset.duplicate(a: TargetAsset) -> TargetAsset {
+    TargetAsset {
+        url: a.url.clone()
+        sha256: a.sha256.clone()
+        size: a.size
+    }
+}
+
+/// Canonical payload signed by Ed25519 inside `update.json`.
+@derive(std.Json, std.Eq)
+pub struct ManifestPayload {
+    pub schema: u32 = MANIFEST_SCHEMA_VERSION
+    pub version: str
+    pub build: str = ""
+    pub pub_date: str = ""
+    pub min_macos: str = ""
+    pub notes_markdown: str = ""
+    pub notes_url: str = ""
+    pub targets: Map<str, TargetAsset>
+}
+
+/// Outer `update.json` envelope. `signature` is standard Base64 of the 64-byte Ed25519
+/// signature computed over the exact UTF-8 bytes of `payload`.
+@derive(std.Json, std.Eq)
+pub struct SignedManifest {
+    pub payload: str
+    pub signature: str
+}
+
+/// Verified release information for the current host's target.
+@derive(std.Eq)
+pub struct ReleaseInfo {
+    pub version: str
+    pub build: str
+    pub pub_date: str
+    pub min_macos: str
+    pub notes_markdown: str
+    pub notes_url: str
+    pub asset: TargetAsset
+}
+
+pub fn ReleaseInfo.duplicate(r: ReleaseInfo) -> ReleaseInfo {
+    ReleaseInfo {
+        version: r.version.clone()
+        build: r.build.clone()
+        pub_date: r.pub_date.clone()
+        min_macos: r.min_macos.clone()
+        notes_markdown: r.notes_markdown.clone()
+        notes_url: r.notes_url.clone()
+        asset: r.asset.duplicate()
+    }
+}
+
+/// Pre-flight assessment of whether the running app can replace itself in place.
+@derive(Copy, std.Eq, std.Show)
+pub enum InstallCapability {
+    /// Running inside a writable `.app` bundle; swap needs no elevation.
+    ReadyDirect
+    /// Running inside a `.app` bundle whose location needs admin elevation (`AuthorizationExecuteWithPrivileges`).
+    ReadyElevated
+    /// Running outside a `.app` bundle (e.g. `blood run` / dev binary).
+    NotInAppBundle
+    /// Running under Gatekeeper App Translocation (read-only random mount); user must move app to `/Applications`.
+    Translocated
+    /// Platform does not support in-place bundle swaps.
+    Unsupported
+}
+
+pub fn InstallCapability.can_install(cap: InstallCapability) -> bool {
+    (cap is .ReadyDirect) || (cap is .ReadyElevated)
+}
+
+/// A downloaded, hash-verified, extracted, and code-sign-verified update ready to swap in.
+@derive(std.Eq)
+pub struct StagedUpdate {
+    pub release: ReleaseInfo
+    /// Private `0700` staging directory owning the archive and extracted `.app`.
+    pub stage_dir: str
+    /// Path to the verified `.app` bundle inside `stage_dir`.
+    pub staged_app_path: str
+    /// Path to the downloaded `.zip` archive inside `stage_dir`.
+    pub archive_path: str
+}
+
+pub fn StagedUpdate.duplicate(s: StagedUpdate) -> StagedUpdate {
+    StagedUpdate {
+        release: s.release.duplicate()
+        stage_dir: s.stage_dir.clone()
+        staged_app_path: s.staged_app_path.clone()
+        archive_path: s.archive_path.clone()
+    }
+}
+
+/// Structured error codes returned by bsparkle operations.
+@derive(Copy, std.Eq, std.Show)
+pub enum ErrorKind {
+    InvalidConfig
+    Network
+    HttpStatus
+    ManifestMalformed
+    SignatureInvalid
+    UnsupportedSchema
+    TargetMissing
+    InvalidVersion
+    OsTooOld
+    HashMismatch
+    SizeMismatch
+    ExtractionFailed
+    CodeSignInvalid
+    VersionMismatch
+    NotInAppBundle
+    Translocated
+    ElevationCancelled
+    ElevationFailed
+    SwapFailed
+    Io
+    Cancelled
+}
+
+/// Structured updater error.
+@derive(std.Eq)
+pub struct UpdateError {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+pub fn UpdateError.new(kind: ErrorKind, message: str) -> UpdateError {
+    UpdateError { kind, message: message.clone() }
+}
+
+pub fn UpdateError.duplicate(e: UpdateError) -> UpdateError {
+    UpdateError { kind: e.kind, message: e.message.clone() }
+}
+
+/// High-level updater UI state.
+@derive(std.Eq)
+pub enum UpdateState {
+    Idle
+    Checking
+    UpToDate { checked_at_s: u64 }
+    Available { release: ReleaseInfo }
+    Downloading { release: ReleaseInfo, received: u64, total: u64 }
+    Verifying { release: ReleaseInfo }
+    ReadyToInstall { staged: StagedUpdate }
+    Installing { release: ReleaseInfo }
+    Failed { error: UpdateError }
+}
+
+pub fn UpdateState.duplicate(s: UpdateState) -> UpdateState {
+    match s {
+        .Idle => .Idle
+        .Checking => .Checking
+        .UpToDate { checked_at_s } => .UpToDate { checked_at_s }
+        .Available { release } => .Available { release: release.duplicate() }
+        .Downloading { release, received, total } => .Downloading {
+            release: release.duplicate()
+            received
+            total
+        }
+        .Verifying { release } => .Verifying { release: release.duplicate() }
+        .ReadyToInstall { staged } => .ReadyToInstall { staged: staged.duplicate() }
+        .Installing { release } => .Installing { release: release.duplicate() }
+        .Failed { error } => .Failed { error: error.duplicate() }
+    }
+}
+
+/// Events emitted by the background worker over its event channel.
+@derive(std.Eq)
+pub enum UpdateEvent {
+    StateChanged { state: UpdateState }
+    /// Emitted right after the detached/elevated apply helper has confirmed readiness.
+    /// The host app should exit cleanly (`0`) so the helper can complete the swap and relaunch.
+    ShouldExitForInstall
+}
+
+/// Persisted updater metadata stored at `~/Library/Application Support/<bundle_id>/bsparkle.json`.
+@derive(std.Json, std.Eq)
+pub struct PersistedState {
+    pub last_checked_s: u64 = 0u64
+    pub skipped_version: str = ""
+    pub last_install_error: str = ""
+}

@@ -1,0 +1,326 @@
+namespace bsparkle
+
+/// Outcome of checking the remote `update.json` feed.
+@derive(std.Eq)
+pub enum CheckOutcome {
+    UpToDate
+    Skipped { release: ReleaseInfo }
+    UpdateAvailable { release: ReleaseInfo }
+}
+
+priv fn build_get_request(url: str, user_agent: str, max_bytes: u64, streaming: bool) -> http.ClientRequest fails { UpdateError } {
+    let base = http.ClientRequest.get(url)
+        .with_max_response_bytes(max_bytes)
+        .with_timeout(if streaming { http.ClientTimeout.streaming() } else { http.ClientTimeout.default() })
+    if user_agent.is_empty() {
+        return move base
+    }
+    try { base.with_header("User-Agent", user_agent)? } catch {
+        _err => fail UpdateError.new(.InvalidConfig, "invalid User-Agent header")
+    }
+}
+
+priv fn redirect_config(allow_insecure_http: bool) -> http.RedirectConfig {
+    http.RedirectConfig {
+        max_redirects: 10u32
+        strip_sensitive_cross_origin: true
+        allow_https_downgrade: allow_insecure_http
+    }
+}
+
+/// Fetches, signature-verifies, and evaluates the update manifest using `http.Client`.
+/// Automatically follows HTTPS redirects (e.g. GitHub Releases -> CDN) while refusing HTTPS->HTTP downgrades.
+pub fn fetch_and_check(
+    cfg: Config,
+    skipped_version: str,
+) -> CheckOutcome needs { http.Client, Platform } fails { UpdateError } {
+    validate_url(cfg.feed_url, cfg.allow_insecure_http)?
+    let _ = parse_semver(cfg.current_version)?
+    let req = build_get_request(cfg.feed_url, cfg.user_agent, cfg.max_manifest_bytes, false)?
+
+    let resp: http.ClientResponse = provide { http.Client.Redirects(redirect_config(cfg.allow_insecure_http)) } {
+        try { http.Client.execute(req)? } catch {
+            http.ClientError.Request { .. } => fail UpdateError.new(.Network, "failed to fetch update manifest")
+            http.ClientError.Response { status, .. } => fail UpdateError.new(.HttpStatus, "manifest HTTP error: $status")
+        }
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail UpdateError.new(.HttpStatus, "manifest HTTP status ${resp.status}")
+    }
+    if resp.body.len() > cfg.max_manifest_bytes {
+        fail UpdateError.new(.SizeMismatch, "manifest exceeded size limit")
+    }
+
+    let payload = verify_and_decode_manifest(resp.body.view_of(), cfg.public_key_b64)?
+    let release = select_release(payload, cfg.target, cfg.allow_insecure_http, cfg.max_archive_bytes)?
+
+    if !is_newer_version(cfg.current_version, release.version)? {
+        return .UpToDate
+    }
+
+    let running_os = Platform.os_version()
+    if !os_version_meets_min(running_os, release.min_macos)? {
+        fail UpdateError.new(.OsTooOld, "requires macOS ${release.min_macos} (running $running_os)")
+    }
+
+    if !skipped_version.is_empty() && skipped_version == release.version {
+        return .Skipped { release: move release }
+    }
+
+    .UpdateAvailable { release: move release }
+}
+
+/// Streams `release.asset.url` to `dest_zip_path` while hashing with SHA-256 and checking
+/// exact byte length. Calls `on_progress(received, total)` for each chunk.
+pub fn download_verified_archive(
+    cfg: Config,
+    release: ReleaseInfo,
+    dest_zip_path: str,
+    on_progress: (u64, u64) -> (),
+) needs { http.Client, std.sys.Fs } fails { UpdateError } {
+    validate_url(release.asset.url, cfg.allow_insecure_http)?
+    let expected_size = release.asset.size
+    if expected_size == 0u64 || expected_size > cfg.max_archive_bytes {
+        fail UpdateError.new(.SizeMismatch, "invalid expected archive size: $expected_size")
+    }
+    let expected_sha = normalize_sha256_hex(release.asset.sha256)?
+
+    let req = build_get_request(release.asset.url, cfg.user_agent, cfg.max_archive_bytes, true)?
+
+    provide { http.Client.Redirects(redirect_config(cfg.allow_insecure_http)) } {
+        let opened: http.OpenedResponse = try { http.Client.open(req)? } catch {
+            http.ClientError.Request { .. } => fail UpdateError.new(.Network, "failed to start archive download")
+            http.ClientError.Response { status, .. } => fail UpdateError.new(.HttpStatus, "download HTTP error: $status")
+        }
+        let (status, _headers, body) = http.OpenedResponse.into_parts(move opened)
+        if status < 200u16 || status >= 300u16 {
+            http.Client.close_body_quiet(move body)
+            fail UpdateError.new(.HttpStatus, "archive download HTTP status $status")
+        }
+
+        let fd = try { std.sys.Fs.open(dest_zip_path, .CreateNew)? } catch {
+            std.sys.IoError { .. } => {
+                http.Client.close_body_quiet(move body)
+                fail UpdateError.new(.Io, "failed to create staged archive file: $dest_zip_path")
+            }
+        }
+
+        let hasher = std.crypto.Sha256.new()
+        let received: u64 = 0u64
+        let stream_err: Option<UpdateError> = .None
+        let chunk_size: u64 = 65_536u64
+
+        while true {
+            let chunk_res: Result<http.ClientBodyChunk, http.ClientError> = try {
+                .Ok(http.Client.read_body(mut body, chunk_size)?)
+            } catch {
+                e => .Err(move e)
+            }
+            match move chunk_res {
+                .Err(_) => {
+                    stream_err = .Some(UpdateError.new(.Network, "archive download interrupted"))
+                    break
+                }
+                .Ok(chunk) => {
+                    if !chunk.data.is_empty() {
+                        let n = chunk.data.len()
+                        if received > expected_size || n > expected_size - received {
+                            stream_err = .Some(UpdateError.new(.SizeMismatch, "downloaded archive exceeded declared size $expected_size"))
+                            break
+                        }
+                        let write_ok = try {
+                            std.sys.Fs.write_all(fd, chunk.data.view_of())?
+                            true
+                        } catch {
+                            std.sys.IoError { .. } => false
+                        }
+                        if !write_ok {
+                            stream_err = .Some(UpdateError.new(.Io, "failed writing archive chunk to disk"))
+                            break
+                        }
+                        hasher.update(chunk.data.view_of())
+                        received += n
+                        on_progress(received, expected_size)
+                    }
+                    if chunk.done {
+                        break
+                    }
+                }
+            }
+        }
+
+        http.Client.close_body_quiet(move body)
+        let close_ok = try {
+            std.sys.Fs.close(move fd)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+
+        if stream_err is .Some(err) {
+            fail err
+        }
+        if !close_ok {
+            fail UpdateError.new(.Io, "failed closing staged archive file")
+        }
+        if received != expected_size {
+            fail UpdateError.new(.SizeMismatch, "downloaded $received bytes, expected $expected_size")
+        }
+        let digest = hasher.finish()
+        let actual_sha = std.enc.hex_32(digest)
+        if actual_sha != expected_sha {
+            fail UpdateError.new(.HashMismatch, "SHA-256 mismatch: expected $expected_sha, got $actual_sha")
+        }
+    }
+}
+
+/// Finds the single top-level `.app` directory inside `extracted_dir`.
+priv fn find_single_app_bundle(extracted_dir: str) -> str needs { std.sys.Fs } fails { UpdateError } {
+    let entries = try { std.sys.Fs.list(extracted_dir)? } catch {
+        std.sys.IoError { .. } => fail UpdateError.new(.ExtractionFailed, "failed listing extracted directory")
+    }
+    let found: Option<str> = .None
+    for entry in entries {
+        if entry.name.ends_with(".app") {
+            if found.is_some() {
+                fail UpdateError.new(.ExtractionFailed, "archive contained multiple .app bundles")
+            }
+            found = .Some(std.path.join(extracted_dir, entry.name))
+        }
+    }
+    let .Some(app_path) = found else {
+        fail UpdateError.new(.ExtractionFailed, "archive did not contain a top-level .app bundle")
+    }
+    app_path
+}
+
+/// Downloads, SHA-256 verifies, extracts, code-sign verifies, and version-checks a release into a
+/// private `0700` staging directory. Cleans up the staging directory automatically on any error.
+pub fn download_and_stage(
+    cfg: Config,
+    release: ReleaseInfo,
+    cache_root: str,
+    on_progress: (u64, u64) -> (),
+    on_verifying: () -> (),
+) -> StagedUpdate needs { http.Client, std.sys.Fs, std.sys.Random, Platform } fails { UpdateError } {
+    let stage_dir = create_private_stage_dir(cache_root)?
+    let archive_path = std.path.join(stage_dir, "update.zip")
+    let extract_dir = std.path.join(stage_dir, "extracted")
+
+    let staged_res: Result<StagedUpdate, UpdateError> = try {
+        download_verified_archive(cfg, release, archive_path, on_progress)?
+        on_verifying()
+
+        try { std.sys.Fs.create_dir_mode(extract_dir, 0o700u32)? } catch {
+            std.sys.IoError { .. } => fail UpdateError.new(.ExtractionFailed, "failed to create extract dir")
+        }
+        if !Platform.extract_zip(archive_path, extract_dir) {
+            fail UpdateError.new(.ExtractionFailed, "ditto failed to extract update archive")
+        }
+
+        let staged_app = find_single_app_bundle(extract_dir)?
+
+        let verify = Platform.verify_bundle(staged_app, cfg.bundle_id, true)
+        match verify {
+            .Valid => {}
+            .BadPath => fail UpdateError.new(.CodeSignInvalid, "staged bundle path invalid")
+            .BadSignature => fail UpdateError.new(.CodeSignInvalid, "staged app code signature failed SecStaticCode check")
+            .TeamMismatch => fail UpdateError.new(.CodeSignInvalid, "staged app signing Team ID does not match running app")
+            .BundleIdMismatch => fail UpdateError.new(.CodeSignInvalid, "staged app bundle ID does not match ${cfg.bundle_id}")
+        }
+
+        let staged_ver_opt = Platform.bundle_version(staged_app)
+        let .Some(staged_ver) = staged_ver_opt else {
+            fail UpdateError.new(.VersionMismatch, "staged app is missing CFBundleShortVersionString")
+        }
+        let v_manifest = parse_semver(release.version)?
+        let v_staged = parse_semver(staged_ver)?
+        if !(semver.Version.cmp_precedence(v_manifest, v_staged) is .Equal) {
+            fail UpdateError.new(.VersionMismatch, "staged bundle version ($staged_ver) != manifest version (${release.version})")
+        }
+
+        .Ok(StagedUpdate {
+            release: release.duplicate()
+            stage_dir: stage_dir.clone()
+            staged_app_path: move staged_app
+            archive_path: move archive_path
+        })
+    } catch {
+        err => .Err(move err)
+    }
+
+    match move staged_res {
+        .Ok(staged) => staged
+        .Err(err) => {
+            let _cleaned = try {
+                std.sys.Fs.remove_tree(stage_dir)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            fail err
+        }
+    }
+}
+
+/// Initiates atomic replacement (direct or admin-elevated) for a verified `StagedUpdate`.
+/// Returns `Ok(())` only after the apply helper is live (and for elevated installs, after the user
+/// completed Touch ID / password auth and the helper signaled `BSPARKLE_READY`). The host app
+/// should exit cleanly (`0`) right after this succeeds.
+pub fn begin_install_and_relaunch(
+    cfg: Config,
+    staged: StagedUpdate,
+    state_file: str,
+) needs { std.sys.Process, Platform } fails { UpdateError } {
+    let cap = Platform.install_capability()
+    match cap {
+        .NotInAppBundle => fail UpdateError.new(.NotInAppBundle, "self-update requires running inside a .app bundle")
+        .Translocated => fail UpdateError.new(.Translocated, "app is running under Gatekeeper App Translocation; move it to /Applications first")
+        .Unsupported => fail UpdateError.new(.SwapFailed, "in-place update unsupported on this platform")
+        .ReadyDirect => {}
+        .ReadyElevated => {}
+    }
+
+    let target_opt = Platform.main_bundle_path()
+    let .Some(target_app) = target_opt else {
+        fail UpdateError.new(.NotInAppBundle, "could not resolve main .app bundle path")
+    }
+    let self_exe = try { std.sys.Process.self_path()? } catch {
+        std.sys.IoError { .. } => fail UpdateError.new(.Io, "could not resolve current executable path")
+    }
+    let pid = std.sys.Process.pid().to_i64().to_i32()
+
+    if cap is .ReadyDirect {
+        let ok = Platform.spawn_apply_direct(
+            self_exe,
+            pid,
+            target_app,
+            staged.staged_app_path,
+            staged.stage_dir,
+            state_file,
+            cfg.bundle_id,
+        )
+        if !ok {
+            fail UpdateError.new(.SwapFailed, "failed to launch detached update helper")
+        }
+        return
+    }
+
+    let (owner_uid, owner_gid) = Platform.stat_owner(target_app) ?? (0u32, 0u32)
+    let outcome = Platform.spawn_apply_elevated(
+        self_exe,
+        pid,
+        owner_uid,
+        owner_gid,
+        target_app,
+        staged.staged_app_path,
+        staged.stage_dir,
+        state_file,
+        cfg.bundle_id,
+    )
+    match outcome {
+        .Started => {}
+        .Cancelled => fail UpdateError.new(.ElevationCancelled, "administrator authorization was cancelled")
+        .Failed => fail UpdateError.new(.ElevationFailed, "failed to start elevated update helper")
+    }
+}

@@ -1,0 +1,453 @@
+namespace bsparkle
+
+priv fn make_signed_feed_bytes(
+    priv_b64: str,
+    version: str,
+    archive_url: str,
+    archive_bytes: [u8],
+    min_macos: str,
+) -> Vec<u8> fails { UpdateError } {
+    let sha = sha256_hex_bytes(archive_bytes)
+    let targets: Map<str, TargetAsset> = Map.new()
+    targets.insert(TARGET_DARWIN_ARM64.clone(), TargetAsset {
+        url: archive_url.clone()
+        sha256: sha
+        size: archive_bytes.len()
+    })
+    let payload = ManifestPayload {
+        schema: MANIFEST_SCHEMA_VERSION
+        version: version.clone()
+        build: version.clone()
+        pub_date: "2026-12-27T19:00:00Z"
+        min_macos: min_macos.clone()
+        notes_markdown: "Bug fixes"
+        notes_url: "https://example.com/releases/v$version"
+        targets: move targets
+    }
+    let signed = sign_manifest(payload, priv_b64)?
+    std.bytes.of_str(encode_signed_manifest(signed))
+}
+
+priv fn test_config(pub_b64: str, current_version: str) -> Config {
+    Config {
+        feed_url: "https://updates.example.com/update.json"
+        public_key_b64: pub_b64.clone()
+        current_version: current_version.clone()
+        bundle_id: "com.example.testapp"
+        auto_check: false
+    }
+}
+
+test "fetch_and_check follows HTTPS redirects and detects upgrades, skips, and OS floor" {
+    provide { std.sys.Host } {
+        let (priv_b64, pub_b64) = generate_keypair_b64()?
+        let zip_data = std.bytes.of_str("dummy-zip-payload-0.2.0")
+        let feed_bytes = make_signed_feed_bytes(
+            priv_b64,
+            "0.2.0",
+            "https://cdn.example.com/TestApp-0.2.0.zip",
+            zip_data.view_of(),
+            "15.0",
+        )?
+
+        let redir_hdrs = http.ClientHeaders.new()
+        redir_hdrs.set("Location", "https://cdn.example.com/releases/v0.2.0/update.json")?
+
+        let stub_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute {
+                matcher: .Url { url: "https://updates.example.com/update.json" }
+                reply: .Ok { status: 302u16, headers: move redir_hdrs, body: [] }
+            })
+            .with_route(http.StubRoute {
+                matcher: .Url { url: "https://cdn.example.com/releases/v0.2.0/update.json" }
+                reply: .Ok { status: 200u16, body: feed_bytes.clone() }
+            })
+
+        provide {
+            http.Client.Stub(move stub_cfg)
+            Platform.Fake(FakePlatformConfig { os_version: "15.4.0" })
+        } {
+            let cfg = test_config(pub_b64, "0.1.0")
+            let outcome = fetch_and_check(cfg, "")?
+            assert outcome is .UpdateAvailable { .. }
+
+            // Skipping 0.2.0 suppresses it.
+            let skipped = fetch_and_check(cfg, "0.2.0")?
+            assert skipped is .Skipped { .. }
+
+            // Same or newer current version reports UpToDate.
+            let same_cfg = test_config(pub_b64, "0.2.0")
+            assert fetch_and_check(same_cfg, "")? is .UpToDate
+            let newer_cfg = test_config(pub_b64, "0.3.0")
+            assert fetch_and_check(newer_cfg, "")? is .UpToDate
+        }
+
+        // Running on macOS 14 fails OsTooOld.
+        let stub_old = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute {
+                matcher: .Url { url: "https://updates.example.com/update.json" }
+                reply: .Ok { status: 200u16, body: feed_bytes }
+            })
+        provide {
+            http.Client.Stub(move stub_old)
+            Platform.Fake(FakePlatformConfig { os_version: "14.7.0" })
+        } {
+            let cfg = test_config(pub_b64, "0.1.0")
+            let kind: ErrorKind = try {
+                let _ = fetch_and_check(cfg, "")?
+                .Io
+            } catch {
+                UpdateError { kind, .. } => kind
+            }
+            assert kind is .OsTooOld
+        }
+    }
+}
+
+test "download_and_stage streams, verifies hash and codesign, and cleans up on tamper or mismatch" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsparkle-stage-")?
+        defer { tmp.close_quiet() }
+
+        let (priv_b64, pub_b64) = generate_keypair_b64()?
+        let zip_data = std.bytes.of_str("0123456789abcdef0123456789abcdef0123456789abcdef")
+        let feed_bytes = make_signed_feed_bytes(
+            priv_b64,
+            "0.2.0",
+            "https://cdn.example.com/TestApp-0.2.0.zip",
+            zip_data.view_of(),
+            "15.0",
+        )?
+        let cfg = test_config(pub_b64, "0.1.0")
+        let payload = verify_and_decode_manifest(feed_bytes.view_of(), cfg.public_key_b64)?
+        let release = select_release(payload, cfg.target, false, cfg.max_archive_bytes)?
+
+        // 1. Happy path with small chunk size to exercise streaming progress callbacks.
+        let stub_ok = http.ClientStubConfig.empty()
+            .with_chunk_size(12u64)
+            .with_route(http.StubRoute {
+                matcher: .Url { url: "https://cdn.example.com/TestApp-0.2.0.zip" }
+                reply: .Ok { status: 200u16, body: zip_data.clone() }
+            })
+        let cache_ok = std.path.join(tmp.path(), "cache-ok")
+        let progress_calls: u64 = 0u64
+        let last_received: u64 = 0u64
+        let saw_verifying = false
+
+        provide {
+            http.Client.Stub(move stub_ok)
+            Platform.Fake(FakePlatformConfig {
+                staged_bundle_name: "TestApp.app"
+                staged_bundle_version: "0.2.0"
+                verify_outcome: .Valid
+            })
+        } {
+            let staged = download_and_stage(
+                cfg,
+                release,
+                cache_ok,
+                |recv, total| {
+                    progress_calls += 1u64
+                    last_received = recv
+                    assert total == zip_data.len()
+                },
+                || {
+                    saw_verifying = true
+                },
+            )?
+            assert progress_calls >= 2u64
+            assert last_received == zip_data.len()
+            assert saw_verifying
+            assert staged.staged_app_path.ends_with("/TestApp.app")
+            assert std.sys.Fs.exists(staged.staged_app_path)?
+        }
+
+        // 2. Tampered archive bytes -> HashMismatch + staging dir cleaned up.
+        let tampered = std.bytes.of_str("XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXX")
+        let stub_bad_hash = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute {
+                matcher: .Url { url: "https://cdn.example.com/TestApp-0.2.0.zip" }
+                reply: .Ok { status: 200u16, body: tampered }
+            })
+        let cache_bad = std.path.join(tmp.path(), "cache-bad-hash")
+        provide {
+            http.Client.Stub(move stub_bad_hash)
+            Platform.Fake(FakePlatformConfig {})
+        } {
+            let kind: ErrorKind = try {
+                let _ = download_and_stage(cfg, release, cache_bad, |_, _| {}, || {})?
+                .Io
+            } catch {
+                UpdateError { kind, .. } => kind
+            }
+            assert kind is .HashMismatch
+            let left = std.sys.Fs.list(cache_bad)?
+            assert left.is_empty()
+        }
+
+        // 3. Team ID mismatch -> CodeSignInvalid + staging dir cleaned up.
+        let stub_team = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute {
+                matcher: .Url { url: "https://cdn.example.com/TestApp-0.2.0.zip" }
+                reply: .Ok { status: 200u16, body: zip_data.clone() }
+            })
+        let cache_team = std.path.join(tmp.path(), "cache-team")
+        provide {
+            http.Client.Stub(move stub_team)
+            Platform.Fake(FakePlatformConfig { verify_outcome: .TeamMismatch })
+        } {
+            let kind: ErrorKind = try {
+                let _ = download_and_stage(cfg, release, cache_team, |_, _| {}, || {})?
+                .Io
+            } catch {
+                UpdateError { kind, .. } => kind
+            }
+            assert kind is .CodeSignInvalid
+            let left = std.sys.Fs.list(cache_team)?
+            assert left.is_empty()
+        }
+
+        // 4. Staged Info.plist version mismatch -> VersionMismatch + cleanup.
+        let stub_ver = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute {
+                matcher: .Url { url: "https://cdn.example.com/TestApp-0.2.0.zip" }
+                reply: .Ok { status: 200u16, body: zip_data }
+            })
+        let cache_ver = std.path.join(tmp.path(), "cache-ver")
+        provide {
+            http.Client.Stub(move stub_ver)
+            Platform.Fake(FakePlatformConfig { staged_bundle_version: "0.1.9" })
+        } {
+            let kind: ErrorKind = try {
+                let _ = download_and_stage(cfg, release, cache_ver, |_, _| {}, || {})?
+                .Io
+            } catch {
+                UpdateError { kind, .. } => kind
+            }
+            assert kind is .VersionMismatch
+            let left = std.sys.Fs.list(cache_ver)?
+            assert left.is_empty()
+        }
+    }
+}
+
+test "begin_install_and_relaunch handles direct, elevated, cancel, and translocation" {
+    provide { std.sys.Host } {
+        let cfg = test_config("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "0.1.0")
+        let staged = StagedUpdate {
+            release: ReleaseInfo {
+                version: "0.2.0"
+                build: "0.2.0"
+                pub_date: ""
+                min_macos: "15.0"
+                notes_markdown: ""
+                notes_url: ""
+                asset: TargetAsset {
+                    url: "https://example.com/a.zip"
+                    sha256: "0000000000000000000000000000000000000000000000000000000000000000"
+                    size: 10u64
+                }
+            }
+            stage_dir: "/tmp/stage-1"
+            staged_app_path: "/tmp/stage-1/extracted/TestApp.app"
+            archive_path: "/tmp/stage-1/update.zip"
+        }
+
+        // Direct install succeeds.
+        provide { Platform.Fake(FakePlatformConfig { capability: .ReadyDirect }) } {
+            begin_install_and_relaunch(cfg, staged, "/tmp/state.json")?
+        }
+
+        // Elevated install started succeeds.
+        provide { Platform.Fake(FakePlatformConfig { capability: .ReadyElevated, elevate_outcome: .Started }) } {
+            begin_install_and_relaunch(cfg, staged, "/tmp/state.json")?
+        }
+
+        // Elevated install cancelled reports ElevationCancelled.
+        provide { Platform.Fake(FakePlatformConfig { capability: .ReadyElevated, elevate_outcome: .Cancelled }) } {
+            let kind: ErrorKind = try {
+                begin_install_and_relaunch(cfg, staged, "/tmp/state.json")?
+                .Io
+            } catch {
+                UpdateError { kind, .. } => kind
+            }
+            assert kind is .ElevationCancelled
+        }
+
+        // Translocated bundle reports Translocated.
+        provide { Platform.Fake(FakePlatformConfig { capability: .Translocated }) } {
+            let kind: ErrorKind = try {
+                begin_install_and_relaunch(cfg, staged, "/tmp/state.json")?
+                .Io
+            } catch {
+                UpdateError { kind, .. } => kind
+            }
+            assert kind is .Translocated
+        }
+    }
+}
+
+test "apply helper enforces signature guard, handshake, and failure persistence" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsparkle-apply-")?
+        defer { tmp.close_quiet() }
+
+        let state_file = std.path.join(tmp.path(), "bsparkle.json")
+        let stage_dir = std.path.join(tmp.path(), "stage")
+        std.sys.Fs.make_dir_all(stage_dir)?
+
+        let argv: Vec<str> = [
+            "--bsparkle-apply",
+            "--elevated",
+            "--wait-pid", "0",
+            "--owner-uid", "501",
+            "--owner-gid", "20",
+            "--relaunch-uid", "501",
+            "--target", "/Applications/TestApp.app",
+            "--staged", "/tmp/stage/TestApp.app",
+            "--stage-dir", stage_dir.clone(),
+            "--state-file", state_file.clone(),
+            "--bundle-id", "com.example.testapp",
+        ]
+        let parsed = parse_apply_args(argv.view_of())
+        let .Some(args) = parsed else { assert false; return }
+        assert args.elevated
+        assert args.owner_uid == 501u32
+
+        // Bad signature is refused before any swap.
+        provide { Platform.Fake(FakePlatformConfig { verify_outcome: .TeamMismatch }) } {
+            assert run_apply_helper(args) == 3u8
+        }
+
+        // Path traversal is refused.
+        let bad_args = ApplyArgs {
+            target_app: "/Applications/../Evil.app"
+            staged_app: "/tmp/TestApp.app"
+            bundle_id: "com.example.testapp"
+        }
+        provide { Platform.Fake(FakePlatformConfig {}) } {
+            assert run_apply_helper(bad_args) == 2u8
+        }
+
+        // Valid elevated swap succeeds and cleans up stage_dir.
+        provide { Platform.Fake(FakePlatformConfig { verify_outcome: .Valid, atomic_replace_ok: true }) } {
+            assert run_apply_helper(args) == 0u8
+            assert !std.sys.Fs.exists(stage_dir)?
+        }
+
+        // Swap failure writes last_install_error to state_file.
+        provide { Platform.Fake(FakePlatformConfig { verify_outcome: .Valid, atomic_replace_ok: false }) } {
+            assert run_apply_helper(args) == 5u8
+            let persisted = load_persisted_state(state_file)
+            assert !persisted.last_install_error.is_empty()
+        }
+    }
+}
+
+test "cli sign and verify roundtrip" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("bsparkle-cli-")?
+        defer { tmp.close_quiet() }
+
+        let (priv_b64, pub_b64) = generate_keypair_b64()?
+        let key_file = std.path.join(tmp.path(), "ed.key")
+        let zip_file = std.path.join(tmp.path(), "App-0.2.0.zip")
+        let manifest_file = std.path.join(tmp.path(), "update.json")
+        std.sys.write_text(key_file, priv_b64)?
+        std.sys.write_text(zip_file, "fake-release-zip-contents")?
+
+        let sign_args: Vec<str> = [
+            "sign",
+            "--version", "0.2.0",
+            "--min-macos", "15.0",
+            "--file", zip_file.clone(),
+            "--url", "https://github.com/example/app/releases/download/v0.2.0/App-0.2.0.zip",
+            "--key-file", key_file.clone(),
+            "--out", manifest_file.clone(),
+        ]
+        assert bsparkle.cli.run_cli(sign_args.view_of()) == 0u8
+        assert std.sys.Fs.exists(manifest_file)?
+
+        let verify_args: Vec<str> = [
+            "verify",
+            "--manifest", manifest_file.clone(),
+            "--pubkey", pub_b64.clone(),
+        ]
+        assert bsparkle.cli.run_cli(verify_args.view_of()) == 0u8
+    }
+}
+
+test "with_client background worker runs check, download, and install end-to-end" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (priv_b64, pub_b64) = generate_keypair_b64()?
+        let zip_data = std.bytes.of_str("end-to-end-worker-zip-payload-0.2.0")
+        let feed_bytes = make_signed_feed_bytes(
+            priv_b64,
+            "0.2.0",
+            "https://cdn.example.com/TestApp-0.2.0.zip",
+            zip_data.view_of(),
+            "15.0",
+        )?
+
+        let stub_cfg = http.ClientStubConfig.empty()
+            .with_route(http.StubRoute {
+                matcher: .Url { url: "https://updates.example.com/update.json" }
+                reply: .Ok { status: 200u16, body: feed_bytes }
+            })
+            .with_route(http.StubRoute {
+                matcher: .Url { url: "https://cdn.example.com/TestApp-0.2.0.zip" }
+                reply: .Ok { status: 200u16, body: zip_data }
+            })
+
+        let cfg = Config {
+            feed_url: "https://updates.example.com/update.json"
+            public_key_b64: pub_b64
+            current_version: "0.1.0"
+            bundle_id: "com.example.bsparkle-worker-test"
+            auto_check: false
+        }
+
+        provide {
+            http.Client.Stub(move stub_cfg)
+            Platform.Fake(FakePlatformConfig {
+                capability: .ReadyElevated
+                elevate_outcome: .Started
+                staged_bundle_name: "TestApp.app"
+                staged_bundle_version: "0.2.0"
+            })
+        } {
+            let saw_exit = with_client(cfg, |client| -> bool {
+                assert client.install_capability() is .ReadyElevated
+                client.check_now()
+
+                let saw_avail = false
+                let saw_ready = false
+                let got_exit = false
+                for _step in 0..32u64 {
+                    let ev_opt = client.recv_event_timeout(5_000u64)
+                    if ev_opt is .Some(ev) {
+                        match ev {
+                            .StateChanged { state: .Available { .. } } => {
+                                saw_avail = true
+                                client.download()
+                            }
+                            .StateChanged { state: .ReadyToInstall { .. } } => {
+                                saw_ready = true
+                                client.install_and_relaunch()
+                            }
+                            .ShouldExitForInstall => {
+                                got_exit = true
+                                break
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        break
+                    }
+                }
+                saw_avail && saw_ready && got_exit
+            })
+            assert saw_exit
+        }
+    }
+}

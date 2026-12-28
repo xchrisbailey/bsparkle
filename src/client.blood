@@ -1,0 +1,362 @@
+namespace bsparkle
+
+/// Commands sent from the UI/main thread to the background bsparkle worker.
+priv enum WorkerCmd {
+    CheckNow { ignore_skip: bool }
+    Download
+    InstallAndRelaunch
+    SkipVersion { version: str }
+    SetAutoCheck { enabled: bool }
+    Shutdown
+}
+
+priv fn WorkerCmd.duplicate(c: WorkerCmd) -> WorkerCmd {
+    match c {
+        .CheckNow { ignore_skip } => .CheckNow { ignore_skip }
+        .Download => .Download
+        .InstallAndRelaunch => .InstallAndRelaunch
+        .SkipVersion { version } => .SkipVersion { version: version.clone() }
+        .SetAutoCheck { enabled } => .SetAutoCheck { enabled }
+        .Shutdown => .Shutdown
+    }
+}
+
+/// Non-blocking handle for controlling the background bsparkle worker from a UI event loop.
+/// Pass `client.wake_fd()` to `ui.Window.watch_fd(fd, EV_UPDATER)` to receive zero-polling wakeups.
+pub linear struct ClientHandle {
+    priv cmd_tx: std.sync.Sink<WorkerCmd>
+    priv ev_ch: std.sync.Channel<UpdateEvent>
+    priv wake_rd: i32
+    priv capability: InstallCapability
+    priv state_file: str
+    priv last_install_error: str
+}
+
+/// File descriptor that becomes readable whenever new `UpdateEvent`s are queued.
+/// Returns `-1` if no wake pipe is active (e.g. under `Platform.Fake`).
+pub fn ClientHandle.wake_fd(c: ClientHandle) -> i32 {
+    c.wake_rd
+}
+
+/// Pre-flight install capability detected at startup.
+pub fn ClientHandle.install_capability(c: ClientHandle) -> InstallCapability {
+    c.capability
+}
+
+/// Any error left behind by a previous failed swap attempt (empty if none).
+pub fn ClientHandle.last_install_error(c: ClientHandle) -> str {
+    c.last_install_error.clone()
+}
+
+/// Triggers an immediate manifest check (ignores any previously skipped version).
+pub fn ClientHandle.check_now(c: ClientHandle) {
+    let _ = c.cmd_tx.send(.CheckNow { ignore_skip: true })
+}
+
+/// Triggers a background check honoring `skipped_version` and `check_interval_s`.
+pub fn ClientHandle.check_background(c: ClientHandle) {
+    let _ = c.cmd_tx.send(.CheckNow { ignore_skip: false })
+}
+
+/// Starts downloading, hashing, extracting, and verifying the currently available release.
+pub fn ClientHandle.download(c: ClientHandle) {
+    let _ = c.cmd_tx.send(.Download)
+}
+
+/// Spawns the detached/elevated apply helper for the currently staged update.
+/// When ready, emits `UpdateEvent.ShouldExitForInstall`.
+pub fn ClientHandle.install_and_relaunch(c: ClientHandle) {
+    let _ = c.cmd_tx.send(.InstallAndRelaunch)
+}
+
+/// Persists `version` as skipped for future background checks.
+pub fn ClientHandle.skip_version(c: ClientHandle, version: str) {
+    let _ = c.cmd_tx.send(.SkipVersion { version: version.clone() })
+}
+
+/// Updates whether automatic periodic checks are enabled.
+pub fn ClientHandle.set_auto_check(c: ClientHandle, enabled: bool) {
+    let _ = c.cmd_tx.send(.SetAutoCheck { enabled })
+}
+
+/// Reveals a staged archive or bundle in Finder (useful as fallback when translocated).
+pub fn ClientHandle.reveal_in_finder(_c: ClientHandle, path: str) -> bool needs { Platform } {
+    Platform.reveal_in_finder(path)
+}
+
+/// Drains one queued `UpdateEvent`, if available.
+pub fn ClientHandle.poll_event(c: ClientHandle) -> Option<UpdateEvent> {
+    match c.ev_ch.try_recv() {
+        .Ok(ev) => .Some(move ev)
+        .Err(_) => .None
+    }
+}
+
+/// Blocks up to `timeout_ms` milliseconds waiting for the next `UpdateEvent`.
+pub fn ClientHandle.recv_event_timeout(c: ClientHandle, timeout_ms: u64) -> Option<UpdateEvent> {
+    let res = c.ev_ch.recv_timeout(timeout_ms * 1_000_000u64)
+    match move res {
+        .Ok(ev) => .Some(match ev {
+            .StateChanged { state } => .StateChanged { state: state.duplicate() }
+            .ShouldExitForInstall => .ShouldExitForInstall
+        })
+        .Err(_) => .None
+    }
+}
+
+/// Drains pending wake bytes from `wake_fd()` after waking up.
+pub fn ClientHandle.drain_wake(c: ClientHandle) needs { Platform } {
+    if c.wake_rd >= 0 {
+        Platform.pipe_drain(c.wake_rd)
+    }
+}
+
+priv fn emit_event(ev_tx: std.sync.Sink<UpdateEvent>, wake_wr: i32, move ev: UpdateEvent) needs { Platform } {
+    let _ = ev_tx.send(move ev)
+    if wake_wr >= 0 {
+        Platform.pipe_notify(wake_wr)
+    }
+}
+
+priv fn persist_best_effort(state_file: str, persisted: PersistedState) needs { std.sys.Fs } {
+    let _saved = try {
+        save_persisted_state(state_file, PersistedState {
+            last_checked_s: persisted.last_checked_s
+            skipped_version: persisted.skipped_version.clone()
+            last_install_error: persisted.last_install_error.clone()
+        })?
+        true
+    } catch {
+        UpdateError { .. } => false
+    }
+}
+
+priv fn emit_state(ev_tx: std.sync.Sink<UpdateEvent>, wake_wr: i32, move st: UpdateState) needs { Platform } {
+    emit_event(ev_tx, wake_wr, .StateChanged { state: move st })
+}
+
+priv fn worker_loop(
+    cfg: Config,
+    state_file: str,
+    cache_root: str,
+    cmd_ch: std.sync.Channel<WorkerCmd>,
+    ev_tx: std.sync.Sink<UpdateEvent>,
+    wake_wr: i32,
+) needs { http.Client, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, Platform } {
+    let persisted = load_persisted_state(state_file)
+    let auto_check = cfg.auto_check
+    let latest_release: Option<ReleaseInfo> = .None
+    let staged_update: Option<StagedUpdate> = .None
+
+    // Optional startup background check if interval has elapsed.
+    if auto_check {
+        let now_s = now_epoch_s()
+        if persisted.last_checked_s == 0u64 ||
+           now_s >= persisted.last_checked_s + cfg.check_interval_s {
+            let _ = cmd_ch.try_send(.CheckNow { ignore_skip: false })
+        }
+    }
+
+    while true {
+        let timeout_ns: u64 = if auto_check && cfg.check_interval_s > 0u64 {
+            // Wake periodically (at most every 15 minutes) to check schedule cleanly.
+            let step_s = if cfg.check_interval_s < 900u64 { cfg.check_interval_s } else { 900u64 }
+            step_s * 1_000_000_000u64
+        } else {
+            3_600_000_000_000u64
+        }
+
+        let recv_res = cmd_ch.recv_timeout(timeout_ns)
+        let cmd_opt: Option<WorkerCmd> = match move recv_res {
+            .Ok(c) => .Some(c.duplicate())
+            .Err(.Timeout) => {
+                if auto_check {
+                    let now_s = now_epoch_s()
+                    if persisted.last_checked_s == 0u64 ||
+                       now_s >= persisted.last_checked_s + cfg.check_interval_s {
+                        .Some(.CheckNow { ignore_skip: false })
+                    } else {
+                        .None
+                    }
+                } else {
+                    .None
+                }
+            }
+            .Err(.Closed) => break
+        }
+
+        let .Some(cmd) = cmd_opt else { continue }
+        match move cmd {
+            .Shutdown => break
+            .SetAutoCheck { enabled } => {
+                auto_check = enabled
+            }
+            .SkipVersion { version } => {
+                persisted.skipped_version = version
+                persist_best_effort(state_file, persisted)
+                latest_release = .None
+                emit_state(ev_tx, wake_wr, .Idle)
+            }
+            .CheckNow { ignore_skip } => {
+                emit_state(ev_tx, wake_wr, .Checking)
+                let skip = if ignore_skip { "" } else { persisted.skipped_version.clone() }
+                let outcome_res: Result<CheckOutcome, UpdateError> = try {
+                    .Ok(fetch_and_check(cfg, skip)?)
+                } catch {
+                    err => .Err(move err)
+                }
+                let now_s = now_epoch_s()
+                match move outcome_res {
+                    .Ok(.UpToDate) => {
+                        persisted.last_checked_s = now_s
+                        persist_best_effort(state_file, persisted)
+                        latest_release = .None
+                        emit_state(ev_tx, wake_wr, .UpToDate { checked_at_s: now_s })
+                    }
+                    .Ok(.Skipped { .. }) => {
+                        persisted.last_checked_s = now_s
+                        persist_best_effort(state_file, persisted)
+                        emit_state(ev_tx, wake_wr, .UpToDate { checked_at_s: now_s })
+                    }
+                    .Ok(.UpdateAvailable { release }) => {
+                        persisted.last_checked_s = now_s
+                        persist_best_effort(state_file, persisted)
+                        let rel_for_ev = release.duplicate()
+                        latest_release = .Some(move release)
+                        emit_state(ev_tx, wake_wr, .Available { release: move rel_for_ev })
+                    }
+                    .Err(err) => {
+                        emit_state(ev_tx, wake_wr, .Failed { error: move err })
+                    }
+                }
+            }
+            .Download => {
+                let .Some(rel) = latest_release else {
+                    emit_state(ev_tx, wake_wr, .Failed {
+                        error: UpdateError.new(.InvalidConfig, "no available update to download")
+                    })
+                    continue
+                }
+                let rel_copy = rel.duplicate()
+                emit_state(ev_tx, wake_wr, .Downloading {
+                    release: rel_copy.duplicate()
+                    received: 0u64
+                    total: rel_copy.asset.size
+                })
+                let stage_res: Result<StagedUpdate, UpdateError> = try {
+                    .Ok(download_and_stage(
+                        cfg,
+                        rel_copy,
+                        cache_root,
+                        |received, total| {
+                            emit_state(ev_tx, wake_wr, .Downloading {
+                                release: rel_copy.duplicate()
+                                received
+                                total
+                            })
+                        },
+                        || {
+                            emit_state(ev_tx, wake_wr, .Verifying { release: rel_copy.duplicate() })
+                        },
+                    )?)
+                } catch {
+                    err => .Err(move err)
+                }
+                match move stage_res {
+                    .Ok(staged) => {
+                        let ev_staged = staged.duplicate()
+                        staged_update = .Some(move staged)
+                        emit_state(ev_tx, wake_wr, .ReadyToInstall { staged: move ev_staged })
+                    }
+                    .Err(err) => {
+                        emit_state(ev_tx, wake_wr, .Failed { error: move err })
+                    }
+                }
+            }
+            .InstallAndRelaunch => {
+                let .Some(staged) = staged_update else {
+                    emit_state(ev_tx, wake_wr, .Failed {
+                        error: UpdateError.new(.SwapFailed, "no staged update ready to install")
+                    })
+                    continue
+                }
+                emit_state(ev_tx, wake_wr, .Installing { release: staged.release.duplicate() })
+                let install_res: Result<(), UpdateError> = try {
+                    begin_install_and_relaunch(cfg, staged, state_file)?
+                    .Ok(())
+                } catch {
+                    err => .Err(move err)
+                }
+                match move install_res {
+                    .Ok(()) => {
+                        emit_event(ev_tx, wake_wr, .ShouldExitForInstall)
+                        break
+                    }
+                    .Err(err) => {
+                        if err.kind is .ElevationCancelled {
+                            emit_state(ev_tx, wake_wr, .ReadyToInstall { staged: staged.duplicate() })
+                        } else {
+                            emit_state(ev_tx, wake_wr, .Failed { error: move err })
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Runs `body` on the caller's thread with a live, structured-concurrency `ClientHandle` backed
+/// by a background worker task (`std.tasks.Tasks`) and self-pipe wakeup fd.
+@inline
+pub fn with_client<R>(
+    cfg: Config,
+    body: ClientHandle -> R from { body },
+) -> R needs { http.Client, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Process, std.tasks.Tasks, Platform } {
+    let state_file = default_state_file_path(cfg.bundle_id)
+    let cache_root = default_cache_root_path(cfg.bundle_id)
+    let cap = Platform.install_capability()
+    let persisted = load_persisted_state(state_file)
+    let last_err = persisted.last_install_error.clone()
+
+    let pipe_opt = Platform.pipe_create()
+    let wake_rd = if pipe_opt is .Some((rd, _)) { rd } else { -1 }
+    let wake_wr = if pipe_opt is .Some((_, wr)) { wr } else { -1 }
+    defer {
+        if wake_rd >= 0 { Platform.pipe_close(wake_rd) }
+        if wake_wr >= 0 { Platform.pipe_close(wake_wr) }
+    }
+
+    let cmd_ch = std.sync.Channel.unbounded<WorkerCmd>()
+    let ev_ch = std.sync.Channel.unbounded<UpdateEvent>()
+    let cmd_tx = cmd_ch.sink()
+    let ev_tx = ev_ch.sink()
+
+    let worker_cfg = cfg.duplicate()
+    let worker_state = state_file.clone()
+    let worker_cache = cache_root.clone()
+
+    scope {
+        let worker_task = fork {
+            worker_loop(worker_cfg, worker_state, worker_cache, cmd_ch, ev_tx, wake_wr)
+        }
+        let handle = ClientHandle {
+            cmd_tx: move cmd_tx
+            ev_ch: move ev_ch
+            wake_rd
+            capability: cap
+            state_file: state_file.clone()
+            last_install_error: move last_err
+        }
+        let out = body(handle)
+        let _ = handle.cmd_tx.send(.Shutdown)
+        cmd_ch.close()
+        std.tasks.Task.join_ok(move worker_task)
+        let ClientHandle { cmd_tx: tx_done, ev_ch: ev_done, .. } = move handle
+        ev_done.close()
+        std.sync.Sink.release(move tx_done)
+        std.sync.Sink.release(move ev_tx)
+        std.sync.Channel.release(move cmd_ch)
+        std.sync.Channel.release(move ev_done)
+        move out
+    }
+}

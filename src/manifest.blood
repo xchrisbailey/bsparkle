@@ -1,0 +1,194 @@
+namespace bsparkle
+
+/// Decodes a 32-byte Base64-encoded Ed25519 key (public key or private seed).
+pub fn decode_ed25519_key32(b64: str) -> [u8; 32] fails { UpdateError } {
+    let trimmed = b64.trim()
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(raw_bytes.view_of(), .Standard)?
+    } catch {
+        std.Malformed { .. } => fail UpdateError.new(.InvalidConfig, "invalid base64 Ed25519 key")
+    }
+    if decoded.len() != 32u64 {
+        fail UpdateError.new(.InvalidConfig, "expected 32-byte Ed25519 key, got ${decoded.len()} bytes")
+    }
+    let out: [u8; 32] = [0u8; 32]
+    for i in 0..32u64 {
+        out[i] = decoded[i]
+    }
+    out
+}
+
+/// Decodes a 64-byte Base64-encoded Ed25519 signature.
+pub fn decode_ed25519_sig64(b64: str) -> Vec<u8> fails { UpdateError } {
+    let trimmed = b64.trim()
+    let raw_bytes = std.bytes.of_str(trimmed)
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(raw_bytes.view_of(), .Standard)?
+    } catch {
+        std.Malformed { .. } => fail UpdateError.new(.SignatureInvalid, "malformed base64 signature")
+    }
+    if decoded.len() != 64u64 {
+        fail UpdateError.new(.SignatureInvalid, "expected 64-byte Ed25519 signature, got ${decoded.len()} bytes")
+    }
+    decoded
+}
+
+/// Encodes a 32-byte key as standard Base64.
+pub fn encode_key32_b64(key: [u8; 32]) -> str {
+    let v: Vec<u8> = Vec.with_capacity(32u64)
+    for i in 0..32u64 {
+        v.push(key[i])
+    }
+    std.enc.base64_str(v.view_of(), .Standard)
+}
+
+/// Generates a new Ed25519 keypair, returning `(private_seed_b64, public_key_b64)`.
+pub fn generate_keypair_b64() -> (str, str) needs { std.sys.Random } fails { UpdateError } {
+    let seed: [u8; 32] = try { std.crypto.ed25519_keygen()? } catch {
+        std.os.Errno { .. } => fail UpdateError.new(.Io, "failed to generate random Ed25519 key")
+    }
+    let pub_key = std.crypto.ed25519_public(seed)
+    (encode_key32_b64(seed), encode_key32_b64(pub_key))
+}
+
+/// Derives the Base64-encoded public key from a Base64-encoded 32-byte private seed.
+pub fn public_key_from_seed_b64(seed_b64: str) -> str fails { UpdateError } {
+    let seed = decode_ed25519_key32(seed_b64)?
+    let pub_key = std.crypto.ed25519_public(seed)
+    encode_key32_b64(pub_key)
+}
+
+/// Signs a `ManifestPayload` with a Base64-encoded 32-byte Ed25519 private seed,
+/// producing a `SignedManifest` ready to serialize as `update.json`.
+pub fn sign_manifest(payload: ManifestPayload, private_seed_b64: str) -> SignedManifest fails { UpdateError } {
+    let seed = decode_ed25519_key32(private_seed_b64)?
+    let payload_json = std.json.encode(payload)
+    let payload_bytes = std.bytes.of_str(payload_json)
+    let sig_arr: [u8; 64] = std.crypto.ed25519_sign_bytes(seed, payload_bytes.view_of())
+    let sig_vec: Vec<u8> = Vec.with_capacity(64u64)
+    for i in 0..64u64 {
+        sig_vec.push(sig_arr[i])
+    }
+    let sig_b64 = std.enc.base64_str(sig_vec.view_of(), .Standard)
+    SignedManifest {
+        payload: move payload_json
+        signature: move sig_b64
+    }
+}
+
+/// Encodes a `SignedManifest` as pretty-printed JSON suitable for writing to `update.json`.
+pub fn encode_signed_manifest(manifest: SignedManifest) -> str {
+    let compact = std.json.encode(manifest)
+    try { std.json.format_pretty(compact)? } catch {
+        std.json.Bad { .. } => compact
+    }
+}
+
+/// Verifies the Ed25519 signature of raw `update.json` bytes and decodes the authenticated `ManifestPayload`.
+pub fn verify_and_decode_manifest(
+    manifest_bytes: [u8],
+    public_key_b64: str,
+) -> ManifestPayload fails { UpdateError } {
+    let pub_key = decode_ed25519_key32(public_key_b64)?
+    let envelope: SignedManifest = try {
+        std.json.decode_bytes<SignedManifest>(manifest_bytes)?
+    } catch {
+        std.json.Bad { .. } => fail UpdateError.new(.ManifestMalformed, "invalid update.json envelope")
+    }
+    let sig = decode_ed25519_sig64(envelope.signature)?
+    let payload_bytes = std.bytes.of_str(envelope.payload)
+    let check = std.crypto.ed25519_verify_bytes(pub_key, payload_bytes.view_of(), sig.view_of())
+    if !(check is .Valid) {
+        fail UpdateError.new(.SignatureInvalid, "Ed25519 signature verification failed")
+    }
+    let payload: ManifestPayload = try {
+        std.json.decode<ManifestPayload>(envelope.payload)?
+    } catch {
+        std.json.Bad { .. } => fail UpdateError.new(.ManifestMalformed, "invalid signed manifest payload")
+    }
+    if payload.schema != MANIFEST_SCHEMA_VERSION {
+        fail UpdateError.new(.UnsupportedSchema, "unsupported manifest schema version: ${payload.schema}")
+    }
+    let _ = parse_semver(payload.version)?
+    move payload
+}
+
+/// Validates a URL against transport security policy.
+pub fn validate_url(url: str, allow_insecure_http: bool) fails { UpdateError } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        fail UpdateError.new(.InvalidConfig, "empty URL")
+    }
+    if trimmed.starts_with("https://") {
+        return
+    }
+    if allow_insecure_http && trimmed.starts_with("http://") {
+        return
+    }
+    fail UpdateError.new(.InvalidConfig, "URL must use https://: $trimmed")
+}
+
+/// Validates a lowercase 64-character SHA-256 hex digest string.
+pub fn normalize_sha256_hex(raw: str) -> str fails { UpdateError } {
+    let trimmed = raw.trim()
+    if trimmed.len() != 64u64 {
+        fail UpdateError.new(.ManifestMalformed, "expected 64-char hex SHA-256, got length ${trimmed.len()}")
+    }
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    for i in 0..64u64 {
+        let b = trimmed.byte(i)
+        if (b >= 48u8 && b <= 57u8) || (b >= 97u8 && b <= 102u8) {
+            out.push_byte(b)
+        } else if b >= 65u8 && b <= 70u8 {
+            out.push_byte(b + 32u8)
+        } else {
+            fail UpdateError.new(.ManifestMalformed, "non-hex character in SHA-256 digest")
+        }
+    }
+    try { out.to_str()? } catch {
+        std.Malformed { .. } => fail UpdateError.new(.ManifestMalformed, "invalid UTF-8 in SHA-256")
+    }
+}
+
+/// Extracts and validates the `ReleaseInfo` for `target` from a verified `ManifestPayload`.
+pub fn select_release(
+    payload: ManifestPayload,
+    target: str,
+    allow_insecure_http: bool,
+    max_archive_bytes: u64,
+) -> ReleaseInfo fails { UpdateError } {
+    let asset_opt = payload.targets.lookup(target)
+    let .Some(asset) = asset_opt else {
+        fail UpdateError.new(.TargetMissing, "manifest has no asset for target '$target'")
+    }
+    validate_url(asset.url, allow_insecure_http)?
+    let norm_sha = normalize_sha256_hex(asset.sha256)?
+    if asset.size == 0u64 {
+        fail UpdateError.new(.ManifestMalformed, "asset size must be > 0")
+    }
+    if asset.size > max_archive_bytes {
+        fail UpdateError.new(.SizeMismatch, "asset size ${asset.size} exceeds max allowed ${max_archive_bytes}")
+    }
+    ReleaseInfo {
+        version: payload.version.clone()
+        build: if payload.build.is_empty() { payload.version.clone() } else { payload.build.clone() }
+        pub_date: payload.pub_date.clone()
+        min_macos: payload.min_macos.clone()
+        notes_markdown: payload.notes_markdown.clone()
+        notes_url: payload.notes_url.clone()
+        asset: TargetAsset {
+            url: asset.url.clone()
+            sha256: norm_sha
+            size: asset.size
+        }
+    }
+}
+
+/// Computes lowercase hex SHA-256 digest of a byte slice.
+pub fn sha256_hex_bytes(data: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    h.update(data)
+    let digest: [u8; 32] = h.finish()
+    std.enc.hex_32(digest)
+}

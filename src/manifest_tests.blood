@@ -1,0 +1,93 @@
+namespace bsparkle
+
+priv fn make_sample_payload(version: str, url: str, sha256: str, size: u64, min_macos: str) -> ManifestPayload {
+    let targets: Map<str, TargetAsset> = Map.new()
+    targets.insert(TARGET_DARWIN_ARM64.clone(), TargetAsset { url: url.clone(), sha256: sha256.clone(), size })
+    ManifestPayload {
+        schema: MANIFEST_SCHEMA_VERSION
+        version: version.clone()
+        build: version.clone()
+        pub_date: "2026-12-27T19:00:00Z"
+        min_macos: min_macos.clone()
+        notes_markdown: "## What's New\n- Faster updates"
+        notes_url: "https://github.com/example/app/releases/tag/v$version"
+        targets: move targets
+    }
+}
+
+test "semver upgrade, equal, downgrade, and v-prefix checks" {
+    assert is_newer_version("0.1.0", "0.2.0")?
+    assert is_newer_version("0.1.0", "v0.1.1")?
+    assert is_newer_version("0.2.0-beta.1", "0.2.0")?
+    assert !is_newer_version("0.2.0", "0.2.0")?
+    assert !is_newer_version("0.2.0", "0.1.9")?
+    assert !is_newer_version("1.0.0", "1.0.0-rc.1")?
+}
+
+test "macos version comparisons" {
+    assert os_version_meets_min("15.4.1", "15.0")?
+    assert os_version_meets_min("15.0.0", "15.0")?
+    assert os_version_meets_min("15.4.1", "")?
+    assert !os_version_meets_min("14.7.2", "15.0")?
+    assert !os_version_meets_min("15.3.0", "15.4")?
+    assert os_version_meets_min("16.0.0", "15.9.9")?
+}
+
+test "ed25519 sign and verify roundtrip rejects tampering and wrong keys" {
+    provide { std.sys.Host } {
+        let (priv_b64, pub_b64) = generate_keypair_b64()?
+        let (_other_priv, other_pub) = generate_keypair_b64()?
+        assert public_key_from_seed_b64(priv_b64)? == pub_b64
+
+        let sha = sha256_hex_bytes(std.bytes.of_str("fake-zip-bytes").view_of())
+        let payload = make_sample_payload(
+            "0.2.0",
+            "https://example.com/App-0.2.0-arm64.zip",
+            sha,
+            14u64,
+            "15.0",
+        )
+        let signed = sign_manifest(payload, priv_b64)?
+        let raw_json = encode_signed_manifest(signed)
+        let raw_bytes = std.bytes.of_str(raw_json)
+
+        // Valid verification succeeds.
+        let decoded = verify_and_decode_manifest(raw_bytes.view_of(), pub_b64)?
+        assert decoded.version == "0.2.0"
+
+        // Wrong public key is rejected.
+        let wrong_key_err: ErrorKind = try {
+            let _ = verify_and_decode_manifest(raw_bytes.view_of(), other_pub)?
+            .Io
+        } catch {
+            UpdateError { kind, .. } => kind
+        }
+        assert wrong_key_err is .SignatureInvalid
+
+        // Tampered payload is rejected.
+        let tampered_json = raw_json.replace("0.2.0", "0.2.1")
+        let tampered_bytes = std.bytes.of_str(tampered_json)
+        let tamper_err: ErrorKind = try {
+            let _ = verify_and_decode_manifest(tampered_bytes.view_of(), pub_b64)?
+            .Io
+        } catch {
+            UpdateError { kind, .. } => kind
+        }
+        assert tamper_err is .SignatureInvalid
+    }
+}
+
+test "url and sha256 validation" {
+    validate_url("https://github.com/xchrisbailey/heme/releases/latest/download/update.json", false)?
+    let http_err: ErrorKind = try {
+        validate_url("http://example.com/update.json", false)?
+        .Io
+    } catch {
+        UpdateError { kind, .. } => kind
+    }
+    assert http_err is .InvalidConfig
+    validate_url("http://127.0.0.1:8080/update.json", true)?
+
+    let upper = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+    assert normalize_sha256_hex(upper)? == "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"
+}

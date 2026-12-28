@@ -1,0 +1,383 @@
+namespace bsparkle
+
+/// Outcome of spawning an elevated apply helper.
+@derive(Copy, std.Eq, std.Show)
+pub enum ElevateOutcome {
+    Started
+    Cancelled
+    Failed
+}
+
+/// Outcome of verifying a macOS `.app` bundle's code signature.
+@derive(Copy, std.Eq, std.Show)
+pub enum BundleVerifyOutcome {
+    Valid
+    BadPath
+    BadSignature
+    TeamMismatch
+    BundleIdMismatch
+}
+
+/// Low-level macOS FFI bindings (`native/bsparkle_mac.m`).
+pub shareable extern service BSparkleMacSys {
+    fn os_version(mut out_buf: [u8]) -> u64 = "bsparkle_mac_os_version"
+    fn main_bundle_path(mut out_buf: [u8]) -> u64 = "bsparkle_mac_main_bundle_path"
+    fn bundle_version(app_path: [u8], mut out_buf: [u8]) -> u64 = "bsparkle_mac_bundle_version"
+    fn bundle_id(app_path: [u8], mut out_buf: [u8]) -> u64 = "bsparkle_mac_bundle_id"
+    fn install_capability() -> i32 = "bsparkle_mac_install_capability"
+    fn verify_bundle(app_path: [u8], expected_bid: [u8], require_same_team: i32) -> i32 = "bsparkle_mac_verify_bundle"
+    fn extract_zip(zip_path: [u8], dest_dir: [u8]) -> i32 = "bsparkle_mac_extract_zip"
+    fn remove_quarantine(path: [u8]) -> i32 = "bsparkle_mac_remove_quarantine"
+    fn wait_pid_exit(pid: i32, timeout_ms: u64) -> i32 = "bsparkle_mac_wait_pid_exit"
+    fn stat_owner(path: [u8], @ptr mut out_uid: [u32], @ptr mut out_gid: [u32]) -> i32 = "bsparkle_mac_stat_owner"
+    fn atomic_replace(target_app: [u8], staged_app: [u8], owner_uid: u32, owner_gid: u32, preserve_owner: i32) -> i32 = "bsparkle_mac_atomic_replace"
+    fn relaunch_app(app_path: [u8], as_uid: u32, elevated: i32) -> i32 = "bsparkle_mac_relaunch_app"
+    fn spawn_apply_direct(
+        self_exe: [u8],
+        wait_pid: i32,
+        target_app: [u8],
+        staged_app: [u8],
+        stage_dir: [u8],
+        state_file: [u8],
+        bundle_id: [u8],
+    ) -> i32 = "bsparkle_mac_spawn_apply_direct"
+    fn spawn_apply_elevated(
+        self_exe: [u8],
+        wait_pid: i32,
+        owner_uid: u32,
+        owner_gid: u32,
+        target_app: [u8],
+        staged_app: [u8],
+        stage_dir: [u8],
+        state_file: [u8],
+        bundle_id: [u8],
+    ) -> i32 = "bsparkle_mac_spawn_apply_elevated"
+    fn reveal_in_finder(path: [u8]) -> i32 = "bsparkle_mac_reveal_in_finder"
+    fn getuid() -> u32 = "bsparkle_mac_getuid"
+    fn getgid() -> u32 = "bsparkle_mac_getgid"
+    fn geteuid() -> u32 = "bsparkle_mac_geteuid"
+    fn pipe_create(@ptr mut out_rd: [i32], @ptr mut out_wr: [i32]) -> i32 = "bsparkle_mac_pipe_create"
+    fn pipe_notify(wr_fd: i32) = "bsparkle_mac_pipe_notify"
+    fn pipe_drain(rd_fd: i32) = "bsparkle_mac_pipe_drain"
+    fn pipe_close(fd: i32) = "bsparkle_mac_pipe_close"
+}
+
+/// Shareable platform abstraction for macOS bundle inspection, verification, extraction, and install.
+/// Backed by `Platform.Live` in production and `Platform.Fake` in offline tests.
+pub shareable service Platform {
+    fn os_version() -> str
+    fn main_bundle_path() -> Option<str>
+    fn bundle_version(app_path: str) -> Option<str>
+    fn bundle_id(app_path: str) -> Option<str>
+    fn install_capability() -> InstallCapability
+    fn verify_bundle(app_path: str, expected_bundle_id: str, require_same_team: bool) -> BundleVerifyOutcome
+    fn extract_zip(zip_path: str, dest_dir: str) -> bool
+    fn remove_quarantine(path: str)
+    fn wait_pid_exit(pid: i32, timeout_ms: u64) -> bool
+    fn stat_owner(path: str) -> Option<(u32, u32)>
+    fn atomic_replace(target_app: str, staged_app: str, owner_uid: u32, owner_gid: u32, preserve_owner: bool) -> bool
+    fn relaunch_app(app_path: str, as_uid: u32, elevated: bool) -> bool
+    fn spawn_apply_direct(
+        self_exe: str,
+        wait_pid: i32,
+        target_app: str,
+        staged_app: str,
+        stage_dir: str,
+        state_file: str,
+        bundle_id: str,
+    ) -> bool
+    fn spawn_apply_elevated(
+        self_exe: str,
+        wait_pid: i32,
+        owner_uid: u32,
+        owner_gid: u32,
+        target_app: str,
+        staged_app: str,
+        stage_dir: str,
+        state_file: str,
+        bundle_id: str,
+    ) -> ElevateOutcome
+    fn reveal_in_finder(path: str) -> bool
+    fn pipe_create() -> Option<(i32, i32)>
+    fn pipe_notify(wr_fd: i32)
+    fn pipe_drain(rd_fd: i32)
+    fn pipe_close(fd: i32)
+}
+
+priv fn decode_buf_str(buf: [u8], len: u64) -> Option<str> {
+    if len == 0u64 || len > buf.len() {
+        return .None
+    }
+    try { .Some(std.text.from_utf8_slice(buf[0..len])?) } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+priv fn map_capability(raw: i32) -> InstallCapability {
+    match raw {
+        0 => .ReadyDirect
+        1 => .ReadyElevated
+        2 => .NotInAppBundle
+        3 => .Translocated
+        _ => .Unsupported
+    }
+}
+
+priv fn map_verify_outcome(raw: i32) -> BundleVerifyOutcome {
+    match raw {
+        0 => .Valid
+        -1 => .BadPath
+        -3 => .TeamMismatch
+        -4 => .BundleIdMismatch
+        _ => .BadSignature
+    }
+}
+
+/// Production macOS platform layer.
+pub layer Platform.Live: Platform needs { BSparkleMacSys } {
+    fn os_version() -> str {
+        let buf: Vec<u8> = Vec.filled(64u64, 0u8)
+        let n = BSparkleMacSys.os_version(mut buf.items.slice_mut(0u64, 64u64))
+        decode_buf_str(buf.view_of(), n) ?? "0.0.0"
+    }
+    fn main_bundle_path() -> Option<str> {
+        let buf: Vec<u8> = Vec.filled(4096u64, 0u8)
+        let n = BSparkleMacSys.main_bundle_path(mut buf.items.slice_mut(0u64, 4096u64))
+        decode_buf_str(buf.view_of(), n)
+    }
+    fn bundle_version(app_path: str) -> Option<str> {
+        let pb = std.bytes.of_str(app_path)
+        let buf: Vec<u8> = Vec.filled(128u64, 0u8)
+        let n = BSparkleMacSys.bundle_version(pb.view_of(), mut buf.items.slice_mut(0u64, 128u64))
+        decode_buf_str(buf.view_of(), n)
+    }
+    fn bundle_id(app_path: str) -> Option<str> {
+        let pb = std.bytes.of_str(app_path)
+        let buf: Vec<u8> = Vec.filled(256u64, 0u8)
+        let n = BSparkleMacSys.bundle_id(pb.view_of(), mut buf.items.slice_mut(0u64, 256u64))
+        decode_buf_str(buf.view_of(), n)
+    }
+    fn install_capability() -> InstallCapability {
+        map_capability(BSparkleMacSys.install_capability())
+    }
+    fn verify_bundle(app_path: str, expected_bundle_id: str, require_same_team: bool) -> BundleVerifyOutcome {
+        let pb = std.bytes.of_str(app_path)
+        let bb = std.bytes.of_str(expected_bundle_id)
+        let rc = BSparkleMacSys.verify_bundle(pb.view_of(), bb.view_of(), if require_same_team { 1 } else { 0 })
+        map_verify_outcome(rc)
+    }
+    fn extract_zip(zip_path: str, dest_dir: str) -> bool {
+        let zb = std.bytes.of_str(zip_path)
+        let db = std.bytes.of_str(dest_dir)
+        BSparkleMacSys.extract_zip(zb.view_of(), db.view_of()) == 0
+    }
+    fn remove_quarantine(path: str) {
+        let pb = std.bytes.of_str(path)
+        let _ = BSparkleMacSys.remove_quarantine(pb.view_of())
+    }
+    fn wait_pid_exit(pid: i32, timeout_ms: u64) -> bool {
+        BSparkleMacSys.wait_pid_exit(pid, timeout_ms) == 0
+    }
+    fn stat_owner(path: str) -> Option<(u32, u32)> {
+        let pb = std.bytes.of_str(path)
+        let uid_out: Vec<u32> = [0u32]
+        let gid_out: Vec<u32> = [0u32]
+        let rc = BSparkleMacSys.stat_owner(
+            pb.view_of(),
+            mut uid_out.items.slice_mut(0u64, 1u64),
+            mut gid_out.items.slice_mut(0u64, 1u64),
+        )
+        if rc != 0 { return .None }
+        .Some((uid_out[0], gid_out[0]))
+    }
+    fn atomic_replace(target_app: str, staged_app: str, owner_uid: u32, owner_gid: u32, preserve_owner: bool) -> bool {
+        let tb = std.bytes.of_str(target_app)
+        let sb = std.bytes.of_str(staged_app)
+        BSparkleMacSys.atomic_replace(
+            tb.view_of(),
+            sb.view_of(),
+            owner_uid,
+            owner_gid,
+            if preserve_owner { 1 } else { 0 },
+        ) == 0
+    }
+    fn relaunch_app(app_path: str, as_uid: u32, elevated: bool) -> bool {
+        let pb = std.bytes.of_str(app_path)
+        BSparkleMacSys.relaunch_app(pb.view_of(), as_uid, if elevated { 1 } else { 0 }) == 0
+    }
+    fn spawn_apply_direct(
+        self_exe: str,
+        wait_pid: i32,
+        target_app: str,
+        staged_app: str,
+        stage_dir: str,
+        state_file: str,
+        bundle_id: str,
+    ) -> bool {
+        let eb = std.bytes.of_str(self_exe)
+        let tb = std.bytes.of_str(target_app)
+        let sb = std.bytes.of_str(staged_app)
+        let db = std.bytes.of_str(stage_dir)
+        let fb = std.bytes.of_str(state_file)
+        let bb = std.bytes.of_str(bundle_id)
+        BSparkleMacSys.spawn_apply_direct(
+            eb.view_of(),
+            wait_pid,
+            tb.view_of(),
+            sb.view_of(),
+            db.view_of(),
+            fb.view_of(),
+            bb.view_of(),
+        ) == 0
+    }
+    fn spawn_apply_elevated(
+        self_exe: str,
+        wait_pid: i32,
+        owner_uid: u32,
+        owner_gid: u32,
+        target_app: str,
+        staged_app: str,
+        stage_dir: str,
+        state_file: str,
+        bundle_id: str,
+    ) -> ElevateOutcome {
+        let eb = std.bytes.of_str(self_exe)
+        let tb = std.bytes.of_str(target_app)
+        let sb = std.bytes.of_str(staged_app)
+        let db = std.bytes.of_str(stage_dir)
+        let fb = std.bytes.of_str(state_file)
+        let bb = std.bytes.of_str(bundle_id)
+        let rc = BSparkleMacSys.spawn_apply_elevated(
+            eb.view_of(),
+            wait_pid,
+            owner_uid,
+            owner_gid,
+            tb.view_of(),
+            sb.view_of(),
+            db.view_of(),
+            fb.view_of(),
+            bb.view_of(),
+        )
+        match rc {
+            0 => .Started
+            1 => .Cancelled
+            _ => .Failed
+        }
+    }
+    fn reveal_in_finder(path: str) -> bool {
+        let pb = std.bytes.of_str(path)
+        BSparkleMacSys.reveal_in_finder(pb.view_of()) != 0
+    }
+    fn pipe_create() -> Option<(i32, i32)> {
+        let rd: Vec<i32> = [-1]
+        let wr: Vec<i32> = [-1]
+        let rc = BSparkleMacSys.pipe_create(
+            mut rd.items.slice_mut(0u64, 1u64),
+            mut wr.items.slice_mut(0u64, 1u64),
+        )
+        if rc != 0 || rd[0] < 0 || wr[0] < 0 {
+            return .None
+        }
+        .Some((rd[0], wr[0]))
+    }
+    fn pipe_notify(wr_fd: i32) {
+        BSparkleMacSys.pipe_notify(wr_fd)
+    }
+    fn pipe_drain(rd_fd: i32) {
+        BSparkleMacSys.pipe_drain(rd_fd)
+    }
+    fn pipe_close(fd: i32) {
+        BSparkleMacSys.pipe_close(fd)
+    }
+}
+
+/// Convenience bundle supplying the live macOS platform and pure-Blood HTTPS client layers.
+/// Pair with `std.sys.Host` and `std.tasks.PoolTasks` at your application's `main()`.
+pub bundle Live = { BSparkleMacSys, Platform.Live, http.DnsLookup, http.Client.Live }
+
+/// Configurable fake platform for deterministic offline unit tests.
+pub struct FakePlatformConfig {
+    pub os_version: str = "15.4.0"
+    pub main_bundle_path: Option<str> = .Some("/Applications/TestApp.app")
+    pub staged_bundle_name: str = "TestApp.app"
+    pub staged_bundle_version: str = "0.2.0"
+    pub staged_bundle_id: str = "com.example.testapp"
+    pub capability: InstallCapability = .ReadyDirect
+    pub verify_outcome: BundleVerifyOutcome = .Valid
+    pub extract_ok: bool = true
+    pub direct_spawn_ok: bool = true
+    pub elevate_outcome: ElevateOutcome = .Started
+    pub atomic_replace_ok: bool = true
+    pub relaunch_ok: bool = true
+}
+
+/// Deterministic in-memory/filesystem fake platform layer for tests.
+pub layer Platform.Fake(cfg: FakePlatformConfig): Platform needs { std.sys.Fs } {
+    fn os_version() -> str { cfg.os_version.clone() }
+    fn main_bundle_path() -> Option<str> {
+        match cfg.main_bundle_path {
+            .Some(p) => .Some(p.clone())
+            .None => .None
+        }
+    }
+    fn bundle_version(_app_path: str) -> Option<str> {
+        if cfg.staged_bundle_version.is_empty() { .None } else { .Some(cfg.staged_bundle_version.clone()) }
+    }
+    fn bundle_id(_app_path: str) -> Option<str> {
+        if cfg.staged_bundle_id.is_empty() { .None } else { .Some(cfg.staged_bundle_id.clone()) }
+    }
+    fn install_capability() -> InstallCapability { cfg.capability }
+    fn verify_bundle(_app_path: str, _expected_bundle_id: str, _require_same_team: bool) -> BundleVerifyOutcome {
+        cfg.verify_outcome
+    }
+    fn extract_zip(_zip_path: str, dest_dir: str) -> bool {
+        if !cfg.extract_ok {
+            return false
+        }
+        let app_dir = std.path.join(dest_dir, cfg.staged_bundle_name)
+        try {
+            std.sys.Fs.make_dir_all(app_dir)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+    }
+    fn remove_quarantine(_path: str) {}
+    fn wait_pid_exit(_pid: i32, _timeout_ms: u64) -> bool { true }
+    fn stat_owner(_path: str) -> Option<(u32, u32)> { .Some((501u32, 20u32)) }
+    fn atomic_replace(_target_app: str, _staged_app: str, _owner_uid: u32, _owner_gid: u32, _preserve_owner: bool) -> bool {
+        cfg.atomic_replace_ok
+    }
+    fn relaunch_app(_app_path: str, _as_uid: u32, _elevated: bool) -> bool {
+        cfg.relaunch_ok
+    }
+    fn spawn_apply_direct(
+        _self_exe: str,
+        _wait_pid: i32,
+        _target_app: str,
+        _staged_app: str,
+        _stage_dir: str,
+        _state_file: str,
+        _bundle_id: str,
+    ) -> bool {
+        cfg.direct_spawn_ok
+    }
+    fn spawn_apply_elevated(
+        _self_exe: str,
+        _wait_pid: i32,
+        _owner_uid: u32,
+        _owner_gid: u32,
+        _target_app: str,
+        _staged_app: str,
+        _stage_dir: str,
+        _state_file: str,
+        _bundle_id: str,
+    ) -> ElevateOutcome {
+        cfg.elevate_outcome
+    }
+    fn reveal_in_finder(_path: str) -> bool { true }
+    fn pipe_create() -> Option<(i32, i32)> { .None }
+    fn pipe_notify(_wr_fd: i32) {}
+    fn pipe_drain(_rd_fd: i32) {}
+    fn pipe_close(_fd: i32) {}
+}

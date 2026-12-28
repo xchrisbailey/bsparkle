@@ -1,0 +1,291 @@
+namespace bsparkle.cli
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.of_str(s)
+    let _ok = try {
+        std.sys.Stdio.write_out(b.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+priv fn usage_text() -> str {
+    "bsparkle - Ed25519 update manifest CLI\n\nUsage:\n  bsparkle keygen\n  bsparkle pubkey (--key-env VAR | --key-file PATH)\n  bsparkle sign --version VER --file ARCHIVE --url HTTPS_URL (--key-env VAR | --key-file PATH) --out update.json\n                [--build BUILD] [--min-macos VER] [--target darwin-arm64]\n                [--pub-date RFC3339] [--notes-url URL] [--notes-file PATH] [--allow-insecure-http]\n  bsparkle verify --manifest update.json --pubkey BASE64\n"
+}
+
+priv fn read_private_seed(key_env: str, key_file: str) -> str needs { std.sys.Env, std.sys.Fs } fails { bsparkle.UpdateError } {
+    if !key_env.is_empty() {
+        let v_opt = std.sys.Env.var(key_env)
+        let .Some(v) = v_opt else {
+            fail bsparkle.UpdateError.new(.InvalidConfig, "environment variable '$key_env' is not set")
+        }
+        let trimmed = v.trim()
+        if trimmed.is_empty() {
+            fail bsparkle.UpdateError.new(.InvalidConfig, "environment variable '$key_env' is empty")
+        }
+        return trimmed
+    }
+    if !key_file.is_empty() {
+        let raw = try { std.sys.Fs.read_text(key_file)? } catch {
+            std.sys.IoError { .. } => fail bsparkle.UpdateError.new(.Io, "failed to read key file: $key_file")
+            std.Malformed { .. } => fail bsparkle.UpdateError.new(.InvalidConfig, "key file is not valid UTF-8")
+        }
+        return raw.trim()
+    }
+    fail bsparkle.UpdateError.new(.InvalidConfig, "must specify --key-env or --key-file")
+}
+
+priv fn cmd_keygen() -> u8 needs { std.sys.Random, std.sys.Stdio } {
+    let res: Result<(str, str), bsparkle.UpdateError> = try {
+        .Ok(bsparkle.generate_keypair_b64()?)
+    } catch {
+        e => .Err(move e)
+    }
+    match move res {
+        .Ok((priv_b64, pub_b64)) => {
+            write_stdout("BSPARKLE_PRIVATE_KEY=$priv_b64\nBSPARKLE_PUBLIC_KEY=$pub_b64\n")
+            0u8
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_pubkey(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let key_env = ""
+    let key_file = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        if i + 1u64 < args.len() {
+            if args[i] == "--key-env" {
+                key_env = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            } else if args[i] == "--key-file" {
+                key_file = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+        }
+        std.sys.Stdio.eprintln("error: unknown argument: ${args[i]}")
+        return 2u8
+    }
+    let res: Result<str, bsparkle.UpdateError> = try {
+        let seed = read_private_seed(key_env, key_file)?
+        .Ok(bsparkle.public_key_from_seed_b64(seed)?)
+    } catch {
+        e => .Err(move e)
+    }
+    match move res {
+        .Ok(pub_b64) => {
+            write_stdout("$pub_b64\n")
+            0u8
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_sign(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let version = ""
+    let build = ""
+    let min_macos = ""
+    let target = bsparkle.TARGET_DARWIN_ARM64
+    let file_path = ""
+    let url = ""
+    let pub_date = ""
+    let notes_url = ""
+    let notes_file = ""
+    let key_env = ""
+    let key_file = ""
+    let out_path = ""
+    let allow_http = false
+
+    let i: u64 = 0u64
+    while i < args.len() {
+        let flag = args[i]
+        if flag == "--allow-insecure-http" {
+            allow_http = true
+            i += 1u64
+            continue
+        }
+        if i + 1u64 >= args.len() {
+            std.sys.Stdio.eprintln("error: missing value for $flag")
+            return 2u8
+        }
+        let val = args[i + 1u64]
+        if flag == "--version" { version = val.clone() }
+        else if flag == "--build" { build = val.clone() }
+        else if flag == "--min-macos" { min_macos = val.clone() }
+        else if flag == "--target" { target = val.clone() }
+        else if flag == "--file" { file_path = val.clone() }
+        else if flag == "--url" { url = val.clone() }
+        else if flag == "--pub-date" { pub_date = val.clone() }
+        else if flag == "--notes-url" { notes_url = val.clone() }
+        else if flag == "--notes-file" { notes_file = val.clone() }
+        else if flag == "--key-env" { key_env = val.clone() }
+        else if flag == "--key-file" { key_file = val.clone() }
+        else if flag == "--out" { out_path = val.clone() }
+        else {
+            std.sys.Stdio.eprintln("error: unknown flag: $flag")
+            return 2u8
+        }
+        i += 2u64
+    }
+
+    if version.is_empty() || file_path.is_empty() || url.is_empty() || out_path.is_empty() {
+        std.sys.Stdio.eprintln("error: --version, --file, --url, and --out are required")
+        return 2u8
+    }
+
+    let res: Result<(), bsparkle.UpdateError> = try {
+        let _ = bsparkle.parse_semver(version)?
+        bsparkle.validate_url(url, allow_http)?
+        if !min_macos.is_empty() {
+            let _ = bsparkle.parse_os_version(min_macos)?
+        }
+        let seed = read_private_seed(key_env, key_file)?
+        let archive_bytes = try { std.sys.Fs.read(file_path)? } catch {
+            std.sys.IoError { .. } => fail bsparkle.UpdateError.new(.Io, "failed to read archive: $file_path")
+        }
+        let size = archive_bytes.len()
+        if size == 0u64 {
+            fail bsparkle.UpdateError.new(.SizeMismatch, "archive is empty: $file_path")
+        }
+        let sha256 = bsparkle.sha256_hex_bytes(archive_bytes.view_of())
+
+        let notes_md = if !notes_file.is_empty() {
+            try { std.sys.Fs.read_text(notes_file)? } catch {
+                std.sys.IoError { .. } => fail bsparkle.UpdateError.new(.Io, "failed to read notes file: $notes_file")
+                std.Malformed { .. } => fail bsparkle.UpdateError.new(.ManifestMalformed, "notes file is not UTF-8")
+            }
+        } else {
+            ""
+        }
+
+        let targets: Map<str, bsparkle.TargetAsset> = Map.new()
+        targets.insert(target.clone(), bsparkle.TargetAsset {
+            url: url.clone()
+            sha256: sha256.clone()
+            size
+        })
+        let payload = bsparkle.ManifestPayload {
+            schema: bsparkle.MANIFEST_SCHEMA_VERSION
+            version: version.clone()
+            build: if build.is_empty() { version.clone() } else { build.clone() }
+            pub_date: pub_date.clone()
+            min_macos: min_macos.clone()
+            notes_markdown: move notes_md
+            notes_url: notes_url.clone()
+            targets: move targets
+        }
+        let signed = bsparkle.sign_manifest(payload, seed)?
+        let pretty = bsparkle.encode_signed_manifest(signed)
+        let parent_opt: Option<str> = try { .Some(std.path.parent(out_path)?) } catch {
+            NotFound { .. } => .None
+        }
+        if parent_opt is .Some(dir) && !dir.is_empty() {
+            try { std.sys.Fs.make_dir_all(dir)? } catch {
+                std.sys.IoError { .. } => fail bsparkle.UpdateError.new(.Io, "failed to create output dir: $dir")
+            }
+        }
+        try { std.sys.write_text(out_path, pretty)? } catch {
+            std.sys.IoError { .. } => fail bsparkle.UpdateError.new(.Io, "failed to write manifest: $out_path")
+        }
+        write_stdout("Wrote signed manifest $out_path (version=$version target=$target size=$size sha256=$sha256)\n")
+        .Ok(())
+    } catch {
+        e => .Err(move e)
+    }
+
+    match move res {
+        .Ok(()) => 0u8
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            1u8
+        }
+    }
+}
+
+priv fn cmd_verify(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let manifest_path = ""
+    let pubkey = ""
+    let i: u64 = 0u64
+    while i < args.len() {
+        if i + 1u64 < args.len() {
+            if args[i] == "--manifest" {
+                manifest_path = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            } else if args[i] == "--pubkey" {
+                pubkey = args[i + 1u64].clone()
+                i += 2u64
+                continue
+            }
+        }
+        std.sys.Stdio.eprintln("error: unknown argument: ${args[i]}")
+        return 2u8
+    }
+    if manifest_path.is_empty() || pubkey.is_empty() {
+        std.sys.Stdio.eprintln("error: --manifest and --pubkey are required")
+        return 2u8
+    }
+
+    let res: Result<bsparkle.ManifestPayload, bsparkle.UpdateError> = try {
+        let bytes = try { std.sys.Fs.read(manifest_path)? } catch {
+            std.sys.IoError { .. } => fail bsparkle.UpdateError.new(.Io, "failed to read manifest: $manifest_path")
+        }
+        .Ok(bsparkle.verify_and_decode_manifest(bytes.view_of(), pubkey)?)
+    } catch {
+        e => .Err(move e)
+    }
+
+    match move res {
+        .Ok(payload) => {
+            write_stdout("Valid signature: version=${payload.version} schema=${payload.schema} targets=${payload.targets.len()}\n")
+            0u8
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("error: ${err.message}")
+            1u8
+        }
+    }
+}
+
+/// Runs the bsparkle CLI with explicit arguments (useful for tests).
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        write_stdout(usage_text())
+        return 0u8
+    }
+    let cmd = args[0]
+    let rest: Vec<str> = []
+    for i in 1..args.len() {
+        rest.push(args[i].clone())
+    }
+    if cmd == "keygen" {
+        cmd_keygen()
+    } else if cmd == "pubkey" {
+        cmd_pubkey(rest.view_of())
+    } else if cmd == "sign" {
+        cmd_sign(rest.view_of())
+    } else if cmd == "verify" {
+        cmd_verify(rest.view_of())
+    } else {
+        std.sys.Stdio.eprintln("error: unknown subcommand '$cmd'")
+        write_stdout(usage_text())
+        2u8
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        run_cli(args.view_of())
+    }
+}

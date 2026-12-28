@@ -1,0 +1,60 @@
+namespace bsparkle
+
+/// Parses a semantic version string, optionally tolerating a leading `"v"` or `"V"`.
+pub fn parse_semver(raw: str) -> semver.Version fails { UpdateError } {
+    let trimmed = raw.trim()
+    let cleaned = if trimmed.starts_with("v") || trimmed.starts_with("V") {
+        trimmed[1..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    try { semver.Version.parse(cleaned)? } catch {
+        semver.Error { .. } => fail UpdateError.new(.InvalidVersion, "invalid semantic version: $raw")
+    }
+}
+
+/// Returns `true` strictly when `candidate` is newer than `current` under SemVer precedence.
+/// Equal versions and downgrades return `false`.
+pub fn is_newer_version(current: str, candidate: str) -> bool fails { UpdateError } {
+    let cur = parse_semver(current)?
+    let cand = parse_semver(candidate)?
+    semver.Version.cmp_precedence(cand, cur) is .Greater
+}
+
+/// Parses a dotted macOS version string like `"15"`, `"15.0"`, or `"15.4.1"` into `(major, minor, patch)`.
+pub fn parse_os_version(raw: str) -> (u64, u64, u64) fails { UpdateError } {
+    let trimmed = raw.trim()
+    if trimmed.is_empty() {
+        fail UpdateError.new(.InvalidVersion, "empty OS version")
+    }
+    let parts = trimmed.split(".")
+    if parts.is_empty() || parts.len() > 3u64 {
+        fail UpdateError.new(.InvalidVersion, "invalid OS version: $raw")
+    }
+    let major = parse_os_part(parts[0], raw)?
+    let minor = if parts.len() > 1u64 { parse_os_part(parts[1], raw)? } else { 0u64 }
+    let patch = if parts.len() > 2u64 { parse_os_part(parts[2], raw)? } else { 0u64 }
+    (major, minor, patch)
+}
+
+priv fn parse_os_part(part: str, full: str) -> u64 fails { UpdateError } {
+    if part.is_empty() {
+        fail UpdateError.new(.InvalidVersion, "invalid OS version: $full")
+    }
+    try { std.num.parse_u64(part)? } catch {
+        std.Malformed { .. } => fail UpdateError.new(.InvalidVersion, "invalid OS version: $full")
+        std.Overflow { .. } => fail UpdateError.new(.InvalidVersion, "OS version overflow: $full")
+    }
+}
+
+/// Returns `true` when `running_os >= min_os`. Empty `min_os` always passes.
+pub fn os_version_meets_min(running_os: str, min_os: str) -> bool fails { UpdateError } {
+    if min_os.trim().is_empty() {
+        return true
+    }
+    let (r_maj, r_min, r_pat) = parse_os_version(running_os)?
+    let (m_maj, m_min, m_pat) = parse_os_version(min_os)?
+    if r_maj != m_maj { return r_maj > m_maj }
+    if r_min != m_min { return r_min > m_min }
+    r_pat >= m_pat
+}
