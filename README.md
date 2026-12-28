@@ -19,12 +19,27 @@ A lightweight, pure-Blood macOS self-updater library and release signing CLI—a
 
 ## CLI Usage
 
+`bsparkle.cli.run_cli(args)` is exported directly by the library so any host project can wire a 5-line release-signing entrypoint:
+
+```blood
+namespace myapp.sign_update
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        bsparkle.cli.run_cli(args.view_of())
+    }
+}
+```
+
+Then run:
+
 ```sh
 # Generate an Ed25519 keypair
-blood run bsparkle.cli.main -- keygen
+blood run myapp.sign_update.main -- keygen
 
 # Sign a release archive and generate update.json
-blood run bsparkle.cli.main -- sign \
+blood run myapp.sign_update.main -- sign \
   --version 0.2.0 \
   --min-macos 15.0 \
   --file dist/MyApp-0.2.0-arm64.zip \
@@ -33,7 +48,7 @@ blood run bsparkle.cli.main -- sign \
   --out dist/update.json
 
 # Verify a signed update.json
-blood run bsparkle.cli.main -- verify \
+blood run myapp.sign_update.main -- verify \
   --manifest dist/update.json \
   --pubkey "<base64-ed25519-public-key>"
 ```
@@ -44,5 +59,4 @@ blood run bsparkle.cli.main -- verify \
 blood check
 blood test
 blood lint
-blood build bsparkle.cli.main --release -o build/bsparkle
 ```
