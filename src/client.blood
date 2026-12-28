@@ -349,6 +349,9 @@ pub fn with_client<R>(
         }
         let out = body(handle)
         let _ = handle.cmd_tx.send(.Shutdown)
+        // The worker can't read `Shutdown` while it waits on the network, and a stalled server
+        // would hold up quitting until the read times out. Queued commands are still delivered.
+        std.tasks.scope_token().cancel()
         cmd_ch.close()
         std.tasks.Task.join_ok(move worker_task)
         let ClientHandle { cmd_tx: tx_done, ev_ch: ev_done, .. } = move handle

@@ -451,3 +451,89 @@ test "with_client background worker runs check, download, and install end-to-end
         }
     }
 }
+
+/// Reads one request, sends `head` and `body`, and returns the open connection.
+priv fn answer_one(listener: std.os.Fd, head: str, body: [u8]) -> std.os.Fd from {} needs { std.sys.Net } fails { std.sys.IoError } {
+    let conn = std.sys.Net.accept(listener)?
+    let req = std.bytes.Bytes.new()
+    try {
+        let _ = std.sys.Net.recv_upto(conn, mut req, 8_192u64)?
+        std.sys.Net.send(conn, std.bytes.of_str(head).view_of())?
+        std.sys.Net.send(conn, body)?
+    } catch {
+        err => {
+            std.sys.Net.close_quiet(move conn)
+            fail err
+        }
+    }
+    move conn
+}
+
+/// Serves the feed, then half of the archive, then goes silent until the client hangs up.
+priv fn serve_stalled_archive(listener: std.os.Fd, feed: [u8], zip: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let feed_conn = answer_one(listener, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${feed.len()}\r\n\r\n", feed)?
+    std.sys.Net.close_quiet(move feed_conn)
+    let zip_conn = answer_one(listener, "HTTP/1.1 200 OK\r\nContent-Length: ${zip.len()}\r\n\r\n", zip[0..zip.len() / 2u64])?
+    let rest = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(zip_conn, mut rest, 1u64) ?? 0u64
+    std.sys.Net.close_quiet(move zip_conn)
+}
+
+test "with_client returns promptly from a stalled download, cleans up, and keeps queued commands" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("bsparkle-stall-")?
+        defer { tmp.close_quiet() }
+        let listener = std.sys.Net.listen(
+            std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), 0u16),
+            std.sys.ListenOptions { backlog: 4 },
+        )?
+        defer { std.sys.Net.close_quiet(move listener) }
+        let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+
+        let (priv_b64, pub_b64) = generate_keypair_b64()?
+        let zip_data = std.bytes.of_str("stalled-archive-payload-0.2.0")
+        let feed_bytes = make_signed_feed_bytes(priv_b64, "0.2.0", "$base/a.zip", zip_data.view_of(), "15.0")?
+        let cfg = Config {
+            feed_url: "$base/update.json"
+            public_key_b64: pub_b64
+            current_version: "0.1.0"
+            bundle_id: "com.example.bsparkle-stall-test"
+            auto_check: false
+            allow_insecure_http: true
+        }
+        let net = http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true)
+
+        provide {
+            std.sys.Env.Overlay(std.sys.EnvPatch.new().set("HOME", tmp.path())?)
+            http.DnsLookup
+            http.Client.Reactor(net)
+            Platform.Fake(FakePlatformConfig {})
+        } {
+            scope {
+                let server = fork { serve_stalled_archive(listener, feed_bytes.view_of(), zip_data.view_of())? }
+                let quit_at: u64 = 0u64
+                let saw_partial = with_client(cfg, |client| -> bool {
+                    client.check_now()
+                    let partial = false
+                    while !partial {
+                        let .Some(ev) = client.recv_event_timeout(5_000u64) else { break }
+                        match ev {
+                            .StateChanged { state: .Available { .. } } => client.download()
+                            .StateChanged { state: .Downloading { received, .. } } => { partial = received > 0u64 }
+                            _ => {}
+                        }
+                    }
+                    client.skip_version("0.2.0")
+                    quit_at = std.sys.Clock.now()
+                    partial
+                })
+                let quit_ms = (std.sys.Clock.now() - quit_at) / 1_000_000u64
+                std.tasks.Task.join(move server)?
+                assert saw_partial
+                assert quit_ms < 5_000u64
+            }
+            assert std.sys.Fs.list(default_cache_root_path(cfg.bundle_id))?.is_empty()
+            assert load_persisted_state(default_state_file_path(cfg.bundle_id)).skipped_version == "0.2.0"
+        }
+    }
+}
