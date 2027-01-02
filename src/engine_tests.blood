@@ -506,6 +506,7 @@ test "with_client returns promptly from a stalled download, cleans up, and keeps
         provide {
             std.sys.Env.Overlay(std.sys.EnvPatch.new().set("HOME", tmp.path())?)
             http.DnsLookup
+            tls.Unaudited
             http.Client.Reactor(net)
             Platform.Fake(FakePlatformConfig {})
         } {

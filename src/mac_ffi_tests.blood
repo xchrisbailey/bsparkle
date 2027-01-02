@@ -100,7 +100,7 @@ ditto -c -k --sequesterRsrc --keepParent "$v2_app" "$zip_path"
 }
 
 test "bsparkle.Live bundle wires http.Client.Live and self-pipe wake_fd" {
-    provide { std.sys.Host, std.tasks.PoolTasks, bsparkle.Live } {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited, bsparkle.Live } {
         let cfg = Config {
             feed_url: "https://example.invalid/update.json"
             public_key_b64: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
